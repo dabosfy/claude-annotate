@@ -1,6 +1,6 @@
 ---
 description: Open a web page (localhost or any site) with drawing and note tools; what you mark comes straight back into this session
-argument-hint: <url> [--poll] | pull | clear | close
+argument-hint: <url> [--poll] | listen [name] [--poll] | pull | clear | close
 ---
 
 The user wants to give visual feedback on a running page. Arguments: `$ARGUMENTS`
@@ -11,6 +11,7 @@ until something arrives.
 
 ## Dispatch on the argument
 
+- `listen [name] [--poll]` → call `annotate_listen` with that name (if given) and `delivery: "poll"` only if `--poll` was given. Say one line: pages in any annotate browser can now pick this session by that name in the toolbar. In poll mode, go on as in "Poll mode only". Batches from another session's page arrive like any other.
 - `pull` → call `annotate_pull` and handle what it returns like a channel event (see below). If it says empty, tell the user to hit Send on the page.
 - `clear` → call `annotate_clear`, confirm in one line.
 - `close` → call `annotate_close`, confirm in one line.

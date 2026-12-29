@@ -30,6 +30,9 @@ const log = (...a) => process.stderr.write(`annotate: ${a.join(" ")}\n`);
 const PARENT_PID = process.ppid; // Claude Code. Captured now: it reads as 1 once the parent is gone.
 const TOKEN = crypto.randomBytes(18).toString("hex");
 const SESSION = TOKEN.slice(0, 8);
+// Public id in the session registry: how pages pick this session. Not derived from the token.
+const SESSION_ID = crypto.randomBytes(4).toString("hex");
+const STARTED_AT = Date.now();
 const BINDING = `__claudeAnnotateBridge_${crypto.randomBytes(6).toString("hex")}`; // not derived from the token; the overlay takes it off window before page scripts run
 const CACHE_DIR = path.join(os.homedir(), ".cache", "claude-annotate");
 const PROFILE_DIR = path.join(CACHE_DIR, "chrome-profile");
@@ -53,7 +56,11 @@ const state = {
   listeners: new Set(),
   lastUrl: null,
   sending: false, // one Send (or Clear) at a time; the build takes seconds
+  name: cleanName(path.basename(process.cwd())) || "session", // shown in other pages' session pickers
+  listening: false, // set by annotate_listen
+  targets: new Map(), // url -> session id that page sends to (absent: this session)
 };
+function cleanName(n) { return String(n || "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 40); }
 
 let endpoint = null;
 let markReady;
@@ -109,6 +116,56 @@ async function exposeBridge(ctx) {
       return { code: 500, body: { ok: false, error: e.message } };
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Session registry and peers
+// ---------------------------------------------------------------------------
+// Every session writes ~/.cache/claude-annotate/sessions/<claude pid>.json (mode 0600, the dir
+// 0700): its loopback endpoint, token, id and name. A page's own bridge reads it to list the live
+// sessions and to hand a batch to the one the page picked. Tokens never reach the page.
+function alive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
+async function readSessions() {
+  const out = [];
+  for (const f of await fsp.readdir(SESSIONS_DIR).catch(() => [])) {
+    if (!f.endsWith(".json")) continue;
+    try {
+      const j = JSON.parse(await fsp.readFile(path.join(SESSIONS_DIR, f), "utf8"));
+      if (!j.id || !j.endpoint || !j.token || !alive(j.pid)) continue;
+      if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(j.endpoint)) continue; // loopback only, whatever the file says
+      out.push(j);
+    } catch { /* half-written or foreign file */ }
+  }
+  return out.sort((a, b) => a.startedAt - b.startedAt);
+}
+async function peerCall(id, p, body) {
+  const peer = (await readSessions()).find((s) => s.id === id);
+  if (!peer) throw new Error("that session is gone");
+  const r = await fetch(peer.endpoint + p, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Annot-Token": peer.token },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10000),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `peer ${r.status}`);
+  return j;
+}
+const targetOf = (url) => state.targets.get(url) || SESSION_ID;
+async function targetInfo(url) {
+  const id = targetOf(url);
+  if (id === SESSION_ID) return { id, name: state.name, self: true };
+  const peer = (await readSessions()).find((s) => s.id === id);
+  return { id, name: peer ? peer.name : "(gone)", self: false, gone: !peer };
+}
+// The open batch a note number belongs to, newest first, if it came from another session's page.
+function relayedFor(n) {
+  return [...state.batches].reverse().find((b) => !b.done && b.relayFrom && b.relayFrom.notes.includes(n)) || null;
+}
+const openRelayed = () => [...state.batches].reverse().find((b) => !b.done && b.relayFrom) || null;
+function relayBack(batch, event) {
+  return peerCall(batch.relayFrom.session, "/relay", { from: SESSION_ID, batch: batch.relayFrom.batch, event })
+    .catch((e) => log(`relay to ${batch.relayFrom.session} failed: ${e.message}`));
 }
 
 // ---------------------------------------------------------------------------
@@ -386,11 +443,12 @@ async function snapshotPage(url) {
   }
 }
 
-async function buildBatch() {
+async function buildBatch(target = SESSION_ID) {
   // Snapshot: a PUT /state during the build replaces the live arrays.
   const pages = [...state.pages.entries()]
-    .map(([url, p]) => [url, { shapes: p.shapes.filter((s) => s.type !== "pen" || (Array.isArray(s.points) && s.points.length > 1)), notes: [...p.notes] }])
-    .filter(([, p]) => p.shapes.length || p.notes.length);
+    // Only what hasn't gone out yet: an earlier batch may have gone to another session, and resending it would mix them.
+    .map(([url, p]) => [url, { shapes: p.shapes.filter((s) => !s.batch && (s.type !== "pen" || (Array.isArray(s.points) && s.points.length > 1))), notes: p.notes.filter((n) => !n.batch) }])
+    .filter(([url, p]) => (p.shapes.length || p.notes.length) && targetOf(url) === target);
   if (!pages.length) throw new Error("Nothing to send yet.");
   const id = ++state.batchSeq;
   const dir = path.join(SHOTS_DIR, `batch-${id}`);
@@ -430,6 +488,7 @@ async function buildBatch() {
     pages: sections.length,
     createdAt: Date.now(),
     done: false,
+    noteNums: sections.flatMap((s) => s.pageState.notes.map((n) => n.n)),
   };
   batch.content = renderContent(batch, sections);
   // Mark what went out as sent, on the live objects (they may have been replaced during the build).
@@ -441,6 +500,15 @@ async function buildBatch() {
     for (const sh of live.shapes) if (ids.has(sh.id) && !sh.batch) sh.batch = id;
   }
   return batch;
+}
+// A batch that could not be handed over: its marks go back to unsent.
+function unsend(batch) {
+  for (const [, p] of state.pages) {
+    for (const n of p.notes) if (n.batch === batch.id) { delete n.batch; n.status = "draft"; }
+    for (const sh of p.shapes) if (sh.batch === batch.id) delete sh.batch;
+  }
+  state.batches = state.batches.filter((b) => b !== batch);
+  return removeBatchFiles(batch);
 }
 
 async function deliver(batch) {
@@ -490,6 +558,7 @@ const INSTRUCTIONS = [
   "Events arrive as <channel source=\"...annotate\" batch=\"N\" notes=\"K\" pages=\"P\">: a list of pages, numbered notes (with the user's text, the element under the pin, its React component chain and source when known), marks (strokes, arrows, lines, boxes, circles), and PNG paths.",
   "When one arrives: Read every PNG path listed (the crops first, the overview for context). Then for each note in order call annotate_progress(note, \"working\"), change the code, and call annotate_progress(note, \"done\", <one short line>) or (note, \"skipped\", <why>). Marks without a note describe what they point at: act on them too. If the dev server hot-reloads you may call annotate_screenshot to check the result. Finish with annotate_done(summary): it shows the summary on the page and removes the temporary screenshots.",
   "Say one short line in the terminal when you start on a batch and one when you finish. The user is watching the page, not the terminal.",
+  "A batch may come from a page open in another session's browser (its first line says so): handle it the same way; progress and done go back to that page.",
   "If the session was started without the channel flag, nothing is pushed: use annotate_pull after the user says they hit Send, or run the loop with annotate_wait in poll mode.",
 ].join(" ");
 
@@ -503,6 +572,11 @@ const TOOLS = [
     name: "annotate_open",
     description: "Open a URL in the annotation browser with the drawing and note tools ready. Reuses the open browser. Returns when the page is loaded. delivery: 'channel' (default, events are pushed into this session when the user hits Send) or 'poll' (you must call annotate_wait).",
     inputSchema: { type: "object", properties: { url: { type: "string" }, delivery: { type: "string", enum: ["channel", "poll"] } }, required: ["url"] },
+  },
+  {
+    name: "annotate_listen",
+    description: "Register this session for pages in any annotate browser (other sessions' too) under a name, and set how batches arrive. name: what the page's session picker shows (default: the folder name). delivery: 'channel' (default) or 'poll' (then call annotate_wait).",
+    inputSchema: { type: "object", properties: { name: { type: "string" }, delivery: { type: "string", enum: ["channel", "poll"] } } },
   },
   {
     name: "annotate_progress",
@@ -561,6 +635,13 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   const args = req.params.arguments || {};
   switch (req.params.name) {
+    case "annotate_listen": {
+      if (args.name) state.name = cleanName(args.name) || state.name;
+      if (args.delivery === "poll" || args.delivery === "channel") state.mode = args.delivery;
+      state.listening = true;
+      await writeSessionFile();
+      return text({ ok: true, id: SESSION_ID, name: state.name, delivery: state.mode, note: "Pages in any annotate browser can now pick this session by name. " + (state.mode === "poll" ? "Call annotate_wait now." : "Batches arrive as channel events.") });
+    }
     case "annotate_open": {
       const url = String(args.url || "").trim();
       state.mode = args.delivery === "poll" ? "poll" : "channel";
@@ -579,6 +660,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       const n = Number(args.note);
       const status = String(args.status);
       const message = String(args.message || "").trim();
+      const rb = relayedFor(n);
+      if (rb) { await relayBack(rb, { type: "progress", n, status, message }); return text("ok"); }
       for (const [, p] of state.pages) for (const note of p.notes) if (note.n === n) { note.status = status; note.result = message; }
       broadcast({ type: "progress", n, status, message });
       return text("ok");
@@ -586,7 +669,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     case "annotate_done": {
       const summary = String(args.summary || "").trim();
       // Without an id: the oldest batch still open, never a newer one Claude hasn't read yet.
-      const batch = args.batch ? state.batches.find((b) => b.id === Number(args.batch)) : state.batches.find((b) => !b.done);
+      const batch = args.batch ? state.batches.find((b) => b.id === Number(args.batch) && !b.remote) : state.batches.find((b) => !b.done && !b.remote); // remote: sent to another session, closed by it
+      if (batch && batch.relayFrom) {
+        batch.done = true;
+        takePending(batch);
+        await relayBack(batch, { type: "done", summary });
+        return text("ok");
+      }
       if (batch) {
         for (const [, p] of state.pages) for (const note of p.notes) if (note.batch === batch.id && (note.status === "pending" || note.status === "working")) note.status = "done";
         batch.done = true;
@@ -597,6 +686,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       return text("ok");
     }
     case "annotate_reply": {
+      const oldest = state.batches.find((b) => !b.done && !b.remote);
+      if (oldest && oldest.relayFrom) { await relayBack(oldest, { type: "toast", text: String(args.text || "").trim() }); return text("shown"); }
       broadcast({ type: "toast", text: String(args.text || "").trim() });
       return text("shown");
     }
@@ -659,8 +750,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (args.viewport) await page.setViewportSize(args.viewport);
       for (const [op, x, y] of args.mouse || []) {
         if (op === "move") await page.mouse.move(x, y, { steps: 10 });
-        else if (op === "down") await page.mouse.down();
-        else if (op === "up") await page.mouse.up();
+        else if (op === "down") { if (x != null && y != null) await page.mouse.move(x, y); await page.mouse.down(); }
+        else if (op === "up") { if (x != null && y != null) await page.mouse.move(x, y, { steps: 2 }); await page.mouse.up(); }
         else if (op === "click") await page.mouse.click(x, y);
         else if (op === "wheel") await page.mouse.wheel(x, y);
         await page.waitForTimeout(40);
@@ -727,16 +818,78 @@ async function route(method, pathname, params, body) {
   if (method === "POST" && pathname === "/note/next") {
     return { code: 200, body: { ok: true, n: state.nextNote++ } };
   }
+  if (method === "GET" && pathname === "/sessions") {
+    const list = (await readSessions()).map((x) => ({ id: x.id, name: x.name, cwd: x.cwd, listening: !!x.listening, self: x.id === SESSION_ID }));
+    return { code: 200, body: { ok: true, self: SESSION_ID, sessions: list } };
+  }
+  if (method === "GET" && pathname === "/target") {
+    return { code: 200, body: { ok: true, target: await targetInfo(params.get("url") || "") } };
+  }
+  if (method === "PUT" && pathname === "/target") {
+    const page = String(body.url || ""), id = String(body.target || "");
+    if (!page || !id) return { code: 400, body: { ok: false, error: "url and target required" } };
+    if (id !== SESSION_ID && !(await readSessions()).some((x) => x.id === id)) return { code: 404, body: { ok: false, error: "no such session" } };
+    if (id === SESSION_ID) state.targets.delete(page); else state.targets.set(page, id);
+    return { code: 200, body: { ok: true, target: await targetInfo(page) } };
+  }
+  if (method === "POST" && pathname === "/deliver") {
+    // A batch built by another session's browser, for this session's Claude. Files stay with the origin.
+    const from = String(body.from || ""), b = body.batch || {};
+    if (!from || !b.content) return { code: 400, body: { ok: false, error: "bad batch" } };
+    const batch = {
+      id: ++state.batchSeq, dir: null, notes: Number(b.notes) || 0, pages: Number(b.pages) || 0, createdAt: Date.now(), done: false,
+      relayFrom: { session: from, batch: Number(b.id), notes: (b.noteNums || []).map(Number) },
+    };
+    batch.content = `From a page in session "${cleanName(body.fromName) || from}" (its browser). Handle it like any batch; progress goes back to that page.\n` + String(b.content).replace(/^Browser annotations · batch \d+/, `Browser annotations · batch ${batch.id}`);
+    const pushed = await deliver(batch);
+    log(`batch ${batch.id} from session ${from}: ${batch.notes} notes → ${pushed ? "written to the channel" : state.mode === "poll" ? "handed to waiter" : "queued (pull)"}`);
+    return { code: 200, body: { ok: true, batch: batch.id, pushed, mode: state.mode } };
+  }
+  if (method === "POST" && pathname === "/relay") {
+    // Progress from the session that is handling a batch this browser sent.
+    const ev = body.event || {}, batch = state.batches.find((x) => x.id === Number(body.batch) && x.remote === String(body.from || ""));
+    if (!batch) return { code: 404, body: { ok: false, error: "no such batch" } };
+    if (ev.type === "progress") {
+      const n = Number(ev.n), status = String(ev.status), message = String(ev.message || "").slice(0, 300);
+      if (!batch.noteNums.includes(n)) return { code: 400, body: { ok: false, error: "note not in batch" } };
+      for (const [, p] of state.pages) for (const note of p.notes) if (note.n === n && note.batch === batch.id) { note.status = status; note.result = message; }
+      broadcast({ type: "progress", n, status, message });
+    } else if (ev.type === "done") {
+      for (const [, p] of state.pages) for (const note of p.notes) if (note.batch === batch.id && (note.status === "pending" || note.status === "working")) note.status = "done";
+      batch.done = true;
+      await removeBatchFiles(batch);
+      broadcast({ type: "done", summary: String(ev.summary || "").slice(0, 500), batch: batch.id });
+    } else if (ev.type === "toast" || ev.type === "status") {
+      broadcast({ type: ev.type, text: String(ev.text || "").slice(0, 300) });
+    }
+    return { code: 200, body: { ok: true } };
+  }
   if (method === "POST" && pathname === "/send") {
     if (state.sending) return { code: 409, body: { ok: false, error: "busy" } };
     state.sending = true;
     try {
+      const target = targetOf(String(body.url || state.lastUrl || ""));
       let batch;
-      try { batch = await buildBatch(); } catch (e) { return { code: 400, body: { ok: false, error: e.message } }; }
+      try { batch = await buildBatch(target); } catch (e) { return { code: 400, body: { ok: false, error: e.message } }; }
+      if (target !== SESSION_ID) {
+        // Built here (this browser has the page), handled there. Files stay until that session says done.
+        const info = await targetInfo(String(body.url || ""));
+        batch.remote = target;
+        state.batches.push(batch);
+        try {
+          const r = await peerCall(target, "/deliver", { from: SESSION_ID, fromName: state.name, batch: { id: batch.id, notes: batch.notes, pages: batch.pages, noteNums: batch.noteNums, content: batch.content } });
+          log(`batch ${batch.id}: ${batch.notes} notes → session ${info.name} (${target}), its batch ${r.batch}`);
+          broadcast({ type: "sent", batch: batch.id, notes: batch.notes, pages: batch.pages, pushed: !!r.pushed, mode: r.mode, to: info.name });
+          return { code: 200, body: { ok: true, batch: batch.id, notes: batch.notes, pages: batch.pages, pushed: !!r.pushed, mode: r.mode, to: info.name, totals: totals() } };
+        } catch (e) {
+          await unsend(batch);
+          return { code: 502, body: { ok: false, error: `couldn't reach session ${info.name}: ${e.message}` } };
+        }
+      }
       const pushed = await deliver(batch);
       log(`batch ${batch.id}: ${batch.notes} notes on ${batch.pages} page(s) → ${pushed ? "written to the channel" : state.mode === "poll" ? "handed to waiter" : "queued (pull)"}`);
       broadcast({ type: "sent", batch: batch.id, notes: batch.notes, pages: batch.pages, pushed, mode: state.mode });
-      return { code: 200, body: { ok: true, batch: batch.id, notes: batch.notes, pages: batch.pages, pushed, mode: state.mode, totals: totals() } };
+      return { code: 200, body: { ok: true, batch: batch.id, notes: batch.notes, pages: batch.pages, pushed, mode: state.mode, to: state.name, totals: totals() } };
     } finally {
       state.sending = false;
     }
@@ -749,6 +902,8 @@ async function route(method, pathname, params, body) {
   }
   if (method === "POST" && pathname === "/status") {
     broadcast({ type: "status", text: String(body.text || "").slice(0, 200) });
+    const rb = openRelayed(); // the edit hook fires here; the page that asked lives in another browser
+    if (rb) relayBack(rb, { type: "status", text: String(body.text || "").slice(0, 200) });
     return { code: 200, body: { ok: true } };
   }
   if (method === "POST" && pathname === "/clear") {
@@ -795,14 +950,18 @@ server.on("error", (e) => log(`http server error: ${e}`));
 // Housekeeping
 // ---------------------------------------------------------------------------
 async function writeSessionFile() {
-  await fsp.mkdir(SESSIONS_DIR, { recursive: true });
+  await fsp.mkdir(SESSIONS_DIR, { recursive: true, mode: 0o700 });
+  await fsp.chmod(SESSIONS_DIR, 0o700).catch(() => {});
   // Prune files whose owning process is gone.
   for (const f of await fsp.readdir(SESSIONS_DIR).catch(() => [])) {
     const pid = Number(f.replace(/\.json$/, ""));
     if (!pid) continue;
     try { process.kill(pid, 0); } catch { await fsp.rm(path.join(SESSIONS_DIR, f), { force: true }).catch(() => {}); }
   }
-  await fsp.writeFile(path.join(SESSIONS_DIR, `${PARENT_PID}.json`), JSON.stringify({ endpoint, token: TOKEN, pid: process.pid, startedAt: Date.now() }));
+  const file = path.join(SESSIONS_DIR, `${PARENT_PID}.json`);
+  const tmp = `${file}.${process.pid}.tmp`; // write then rename: readers never see half a file
+  await fsp.writeFile(tmp, JSON.stringify({ endpoint, token: TOKEN, pid: process.pid, id: SESSION_ID, name: state.name, cwd: process.cwd(), listening: state.listening, startedAt: STARTED_AT }), { mode: 0o600 });
+  await fsp.rename(tmp, file);
 }
 
 

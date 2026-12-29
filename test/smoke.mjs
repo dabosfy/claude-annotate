@@ -38,8 +38,8 @@ assert.match(client.getInstructions() || "", /annotate_progress/, "instructions 
 console.log("✓ channel capability + instructions");
 
 const names = (await client.listTools()).tools.map((t) => t.name).sort();
-assert.deepEqual(names, ["annotate_clear", "annotate_close", "annotate_done", "annotate_open", "annotate_progress", "annotate_pull", "annotate_reply", "annotate_screenshot", "annotate_wait"]);
-console.log("✓ 9 tools, no debug tool without ANNOTATE_DEBUG");
+assert.deepEqual(names, ["annotate_clear", "annotate_close", "annotate_done", "annotate_listen", "annotate_open", "annotate_progress", "annotate_pull", "annotate_reply", "annotate_screenshot", "annotate_wait"]);
+console.log("✓ 10 tools, no debug tool without ANNOTATE_DEBUG");
 
 const pull = await client.callTool({ name: "annotate_pull", arguments: {} });
 assert.match(pull.content[0].text, /"status": "empty"/);
@@ -76,6 +76,26 @@ await client.callTool({ name: "annotate_progress", arguments: { note: 1, status:
 const after = await (await fetch(`${endpoint}/state?url=${encodeURIComponent(url)}`, { headers: H })).json();
 assert.equal(after.notes[0].status, "working", "progress mutates the stored note");
 console.log("✓ bridge: token gate, state round trip, note numbering, progress");
+
+// Session registry and pairing.
+assert.equal(fs.statSync(sessionFile).mode & 0o777, 0o600, "session file is private");
+const reg = JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+assert.ok(reg.id && reg.name && reg.cwd, "registry has id, name, cwd");
+const sess = await (await fetch(`${endpoint}/sessions`, { headers: H })).json();
+assert.ok(sess.sessions.some((x) => x.id === reg.id && x.self), "lists itself");
+assert.ok(sess.sessions.every((x) => !("token" in x) && !("endpoint" in x)), "no tokens or endpoints to the page");
+assert.equal((await fetch(`${endpoint}/target`, { method: "PUT", headers: H, body: JSON.stringify({ url, target: "nope" }) })).status, 404, "unknown target rejected");
+const tg = await (await fetch(`${endpoint}/target?url=${encodeURIComponent(url)}`, { headers: H })).json();
+assert.equal(tg.target.id, reg.id, "default target is this session");
+const lst = await client.callTool({ name: "annotate_listen", arguments: { name: "smoke-listener", delivery: "poll" } });
+assert.match(lst.content[0].text, /smoke-listener/);
+assert.equal(JSON.parse(fs.readFileSync(sessionFile, "utf8")).name, "smoke-listener", "listen renames in the registry");
+const dl = await (await fetch(`${endpoint}/deliver`, { method: "POST", headers: H, body: JSON.stringify({ from: "peer0001", fromName: "other", batch: { id: 7, notes: 1, pages: 1, noteNums: [42], content: "Browser annotations · batch 7 · 1 page" } }) })).json();
+assert.ok(dl.ok && dl.batch, "accepts a batch from another session");
+const pulled = await client.callTool({ name: "annotate_pull", arguments: {} });
+assert.match(pulled.content[0].text, /From a page in session "other"/, "relayed batch says where it came from");
+assert.equal((await fetch(`${endpoint}/relay`, { method: "POST", headers: H, body: JSON.stringify({ from: "peer0001", batch: 999, event: { type: "done" } }) })).status, 404, "relay for an unknown batch rejected");
+console.log("✓ registry is private, sessions list, target, listen, deliver, relay guard");
 
 // The hook finds the session by parent pid and posts a status line: watch it arrive on the SSE stream.
 const events = await fetch(`${endpoint}/events?t=${token}`);

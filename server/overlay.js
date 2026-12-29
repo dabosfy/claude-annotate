@@ -50,6 +50,7 @@
     trash: '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>',
     send: '<path d="M22 2 11 13"/><path d="m22 2-7 20-4-9-9-4 20-7z"/>',
     check: '<path d="M20 6 9 17l-5-5"/>',
+    term: '<path d="m4 17 6-5-6-5"/><path d="M12 19h8"/>',
     copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
     x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     grip: '<circle cx="9" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.4" fill="currentColor" stroke="none"/>',
@@ -81,6 +82,7 @@
   let clearArmed = null;
   let sse = null;
   let quietTimer = null; // fires the "/annotate pull" hint when a Send gets no reaction
+  let target = { id: null, name: "Claude", self: true }; // the session this page sends to
 
   // ---------------------------------------------------------------------------
   // Transport
@@ -113,7 +115,7 @@
   // ---------------------------------------------------------------------------
   // DOM scaffold
   // ---------------------------------------------------------------------------
-  let host, root, docLayer, svg, shapesG, draftG, pinsLayer, chrome, bar, popover, toasts, ticker, rim;
+  let host, root, docLayer, svg, shapesG, draftG, pinsLayer, chrome, bar, popover, toasts, ticker, rim, menu;
 
   const CSS = `
 :host { all: initial; position: absolute; top: 0; left: 0; width: 0; height: 0; z-index: 2147483646; display: block; }
@@ -268,6 +270,18 @@ svg.ink g.draft { opacity: .9; }
   box-shadow: inset 0 1px 0 rgba(255,255,255,.1), 0 0 0 1px rgba(255,255,255,.08), 0 24px 60px -20px rgba(0,0,0,.75);
   transform-origin: var(--ox, 0) var(--oy, 0); animation: popin .22s cubic-bezier(.34,1.56,.64,1) both; }
 .pop.hidden { display: none; }
+.tgt { width: auto !important; max-width: 170px; padding: 0 10px !important; gap: 6px; display: flex; align-items: center; font: 600 12px/1 inherit; font-family: inherit; }
+.tgt .tname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tgt.away { color: #FFD23F; }
+.menu { position: fixed; min-width: 220px; max-width: min(340px, calc(100vw - 24px)); padding: 6px; border-radius: 14px; background: rgba(20,17,26,.95); color: #F4F1F7;
+  box-shadow: 0 0 0 1px rgba(255,255,255,.08), 0 24px 60px -20px rgba(0,0,0,.75); }
+.menu.hidden { display: none; }
+.menu .mh { padding: 6px 8px 4px; font-size: 11px; color: rgba(244,241,247,.55); }
+.menu button { display: grid; grid-template-columns: 16px 1fr; gap: 2px 8px; width: 100%; text-align: left; padding: 8px; border: 0; border-radius: 10px; background: transparent; color: inherit; cursor: pointer; font: 13px/1.25 inherit; font-family: inherit; }
+.menu button:hover, .menu button.on { background: rgba(255,255,255,.08); }
+.menu .ck { grid-row: span 2; align-self: center; }
+.menu .nm { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu .cw { font-size: 11px; color: rgba(244,241,247,.55); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pop .head { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
 .pop .num { width: 22px; height: 22px; border-radius: 999px; display: grid; place-items: center; background: var(--ink); color: var(--ink-dark); font-weight: 700; font-size: 12px; }
 .pop .title { font-weight: 600; font-size: 12.5px; color: rgba(244,241,247,.72); flex: 1; }
@@ -354,6 +368,10 @@ svg.ink g.draft { opacity: .9; }
     popover.setAttribute("role", "dialog");
     popover.setAttribute("aria-label", "Note");
     chrome.appendChild(popover);
+    menu = el("div", "menu hidden");
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", "Send to session");
+    chrome.appendChild(menu);
     bar = el("div", "bar");
     bar.setAttribute("role", "toolbar");
     bar.setAttribute("aria-label", "Annotate");
@@ -861,6 +879,7 @@ svg.ink g.draft { opacity: .9; }
       <button class="tb" type="button" data-act="undo" aria-label="Undo" ${undo.length ? "" : "disabled"}>${svgIcon("undo")}<span class="kbd">Undo<b>⌘Z</b></span></button>
       <span class="sep"></span>
       <button class="tb" type="button" data-act="copy" aria-label="Copy image" ${!notes.length && !shapes.length ? "disabled" : ""}>${svgIcon("copy")}<span class="kbd">Copy image<b>C</b></span></button>
+      <button class="tb tgt${target.self ? "" : " away"}" type="button" data-act="target" aria-label="Send to which session" title="Sends to: ${esc(target.name)}">${svgIcon("term", 15)}<span class="tname">${esc(target.name)}</span></button>
       <button class="send ${s.cls}" type="button" data-act="send" ${s.disabled ? "disabled" : ""}><span class="live"></span><span class="label">${s.label}</span>${s.count || s.cls === "done" ? `<span class="cnt"><span class="num">${s.count || ""}</span>${svgIcon("check", 13)}</span>` : ""}</button>
       <button class="tb danger${clearArmed ? " armed" : ""}${phase === "done" && !clearArmed ? " glow" : ""}" type="button" data-act="clear" aria-label="Clear everything">${svgIcon("trash")}${clearArmed ? "<span>Sure?</span>" : `<span class="kbd">Clear all pages</span>`}</button>`;
     if (html !== lastBar) {
@@ -929,9 +948,11 @@ svg.ink g.draft { opacity: .9; }
         case "undo": return doUndo();
         case "send": return send();
         case "copy": return copyImage();
+        case "target": return toggleMenu();
         case "clear": return armClear();
       }
     });
+    menu.addEventListener("click", (e) => { const b = e.target.closest("button[data-sid]"); if (b) pickTarget(b.dataset.sid); });
     bindDrag();
 
     // Drawing
@@ -1085,6 +1106,7 @@ svg.ink g.draft { opacity: .9; }
     if (meta && e.key === "Enter") { e.preventDefault(); send(); return; }
     if (meta || e.altKey) return;
     const k = e.key.toLowerCase();
+    if (e.key === "Escape" && menu && !menu.classList.contains("hidden")) { closeMenu(); return; }
     if (e.key === "Escape") { if (clearArmed) disarmClear(); else if (mode === "draw") setMode("browse"); return; } // never steals the page's own Escape
     if (mode === "browse" && !(k in KEYS) && k !== "v") return;
     if (k === "v") { setMode(mode === "draw" ? "browse" : "draw"); return; }
@@ -1105,7 +1127,7 @@ svg.ink g.draft { opacity: .9; }
     clearTimeout(saveTimer);
     try { await req("PUT", "/state", { url: pageUrl(), shapes, notes }); } catch { /* fallthrough */ }
     try {
-      const r = await req("POST", "/send");
+      const r = await req("POST", "/send", { url: pageUrl() });
       for (const n of notes) if (!n.batch) { n.batch = r.batch; n.status = "pending"; }
       for (const s of shapes) if (!s.batch) s.batch = r.batch;
       totals = r.totals || totals;
@@ -1115,7 +1137,7 @@ svg.ink g.draft { opacity: .9; }
       wigglePins();
       rim.classList.remove("flash"); void rim.offsetWidth; rim.classList.add("flash");
       const where = r.pages > 1 ? ` across ${r.pages} pages` : "";
-      toast(`Sent ${r.notes} note${r.notes === 1 ? "" : "s"}${where}. The pins update as Claude works.`, "ok");
+      toast(`Sent ${r.notes} note${r.notes === 1 ? "" : "s"}${where} to ${r.to || "Claude"}. The pins update as Claude works.`, "ok");
       // The server cannot tell whether the channel is on. If nothing comes back, say what to do.
       clearTimeout(quietTimer);
       quietTimer = setTimeout(() => { if (phase === "sent") toast("Nothing from Claude yet? In the session, type /annotate pull."); }, 20000);
@@ -1166,6 +1188,30 @@ svg.ink g.draft { opacity: .9; }
       copying = false;
     }
   }
+  // Session picker: every live session that has the plugin, from the registry (names only; the
+  // bridge keeps the tokens). The choice is per page and lives on this session's bridge.
+  async function toggleMenu() {
+    if (!menu.classList.contains("hidden")) return closeMenu();
+    let list;
+    try { list = await req("GET", "/sessions"); } catch (e) { return toast(`Couldn't list sessions: ${e.message}`); }
+    const items = list.sessions.map((x) => `<button type="button" data-sid="${esc(x.id)}" class="${x.id === target.id ? "on" : ""}" role="menuitemradio" aria-checked="${x.id === target.id}"><span class="ck">${x.id === target.id ? svgIcon("check", 14) : ""}</span><span class="nm">${esc(x.name)}${x.self ? " · this browser" : ""}</span><span class="cw">${esc(x.cwd || "")}</span></button>`).join("");
+    menu.innerHTML = th(`<div class="mh">Send this page to</div>${items}`);
+    const r = bar.getBoundingClientRect();
+    menu.style.left = `${clamp(r.right - 340, 12, innerWidth - 240)}px`;
+    menu.style.bottom = `${innerHeight - r.top + 8}px`;
+    menu.classList.remove("hidden");
+  }
+  function closeMenu() { menu.classList.add("hidden"); menu.innerHTML = th(""); }
+  async function pickTarget(id) {
+    closeMenu();
+    try {
+      const r = await req("PUT", "/target", { url: pageUrl(), target: id });
+      target = r.target;
+      renderToolbar();
+      toast(`This page now sends to ${target.name}.`, "ok");
+    } catch (e) { toast(`Couldn't switch: ${e.message}`); }
+  }
+
   function armClear() {
     if (clearArmed) { disarmClear(); clearAll(); return; }
     clearArmed = setTimeout(disarmClear, 2200);
@@ -1195,6 +1241,7 @@ svg.ink g.draft { opacity: .9; }
   async function hydrate() {
     try {
       const r = await req("GET", `/state?url=${encodeURIComponent(pageUrl())}`);
+      req("GET", `/target?url=${encodeURIComponent(pageUrl())}`).then((t) => { target = t.target; renderToolbar(); }).catch(() => {});
       shapes = r.shapes || [];
       notes = r.notes || [];
       totals = r.totals || totals;

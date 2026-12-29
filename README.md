@@ -118,7 +118,9 @@ The overlay works on any http(s) page, but only in the browser window this sessi
 
 ![Mid-batch: a toast says Sent 3 notes. Pin 1 pulses with a spinning ring while the ticker above the toolbar reads working on note 1. The Send button has turned into a breathing Claude is on it.](assets/working.png)
 
-Tools the server exposes: `annotate_open`, `annotate_progress`, `annotate_done`, `annotate_reply`, `annotate_screenshot`, `annotate_pull`, `annotate_wait`, `annotate_clear`, `annotate_close`. The `/annotate` command tells Claude how to use them; the server's MCP instructions repeat the protocol so a channel event is handled even if you never typed the command in this session.
+**Several sessions.** Each session registers itself in `~/.cache/claude-annotate/sessions/` (one file per session, mode 0600 in a 0700 folder: loopback endpoint, token, id, name, folder). The toolbar's session button lists the live sessions by name and folder; the choice is per page. On Send, the bridge of the browser that has the page builds the batch (screenshots stay there) and hands it over loopback to the chosen session's bridge with that session's token; progress and done come back the same way. Pages never see tokens or endpoints, and one Send only takes the pages that point at the same session. `/annotate listen [name]` names a session (default: its folder) without opening a browser.
+
+Tools the server exposes: `annotate_open`, `annotate_listen`, `annotate_progress`, `annotate_done`, `annotate_reply`, `annotate_screenshot`, `annotate_pull`, `annotate_wait`, `annotate_clear`, `annotate_close`. The `/annotate` command tells Claude how to use them; the server's MCP instructions repeat the protocol so a channel event is handled even if you never typed the command in this session.
 
 ### The channel flag
 
