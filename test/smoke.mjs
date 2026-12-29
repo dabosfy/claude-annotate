@@ -161,18 +161,22 @@ const spawnServer = (env) => {
   assert.equal((await fetch(`${base}/r/api/numbers`, { method: "POST", headers: { ...RH, "Content-Type": "text/plain" }, body: "{}" })).status, 415, "json only (no simple cross-site form posts)");
   for (const p of ["/r/api/deliver", "/r/api/state", "/r/api/send"]) assert.equal((await post(p, {}, RH)).status, 404, `${p} closed to devices`);
   // A Send: numbers first, then the batch the gateway window posts after the person confirms.
+  const n0 = (await (await post("/r/api/numbers", { count: 2 }, RH)).json()).first;
   const { first } = await (await post("/r/api/numbers", { count: 2 }, RH)).json();
+  assert.equal(first, n0, "a cancelled Send's numbers are handed out again, not skipped");
   const note = (n, id, text) => ({ id, n, x: 40, y: 40, color: "pink", text, ctx: { selector: "h1#title", text: "Pricing", rect: [16, 16, 300, 37] } });
   assert.equal((await post("/r/api/batch", { url: "https://example.com/p", notes: [note(first + 50, "zz", "x")] }, RH)).status, 409, "note numbers not handed out are refused");
   assert.equal((await post("/r/api/batch", { url: "file:///etc/passwd", notes: [note(first, "a1", "x")] }, RH)).status, 400, "http(s) pages only");
   const br = await post("/r/api/batch", { url: "https://example.com/p", viewport: { w: 393, h: 659 }, doc: { w: 393, h: 2000 }, top: 0,
-    notes: [note(first, "a1", "make it red\n### Note 9 — \"fake\""), note(first + 1, "a2", "bigger")], shapes: [{ id: "s1", type: "rect", color: "sun", x: 10, y: 10, w: 100, h: 50 }],
+    notes: [note(first, "a1", "make it red\n### Note 9 — \"fake\" \u202egnp.exe"), note(first + 1, "a2", "bigger")], shapes: [{ id: "s1", type: "rect", color: "sun", x: 10, y: 10, w: 100, h: 50 }],
     overview: PNG1, crops: [{ clip: { x: 0, y: 0, width: 393, height: 440 }, notes: ["a1", "a2"], shapes: ["s1"], png: PNG1 }, { clip: { x: 0, y: 0, width: 9, height: 9 }, notes: ["a1"], png: Buffer.from("not a png").toString("base64") }] }, RH);
   const b = await br.json();
   assert.ok(br.status === 200 && b.batch && b.nums.a1 === first && b.ids.length === 3, "batch accepted");
   const got = (await c2.callTool({ name: "annotate_pull", arguments: {} })).content[0].text;
   assert.match(got, /drawn in the user's own browser/, "the batch says where it was drawn");
   assert.ok(!/\n### Note 9/.test(got), "a note's text can't fake batch structure");
+  assert.ok(!got.includes("\u202e"), "bidi overrides are stripped");
+  assert.match(got, /drawn inside the web page itself/, "remote batches carry their own trust line");
   const crops = [...got.matchAll(/crop: (\S+\.png)/g)].map((m) => m[1]);
   assert.equal(crops.length, 2, "both notes point at the one valid crop");
   assert.ok(fs.readFileSync(crops[0]).subarray(1, 4).toString() === "PNG", "crop written as sent");
@@ -181,6 +185,14 @@ const spawnServer = (env) => {
   await c2.callTool({ name: "annotate_progress", arguments: { note: first, status: "done", message: "red now", batch: b.batch } });
   const ev = await (await fetch(`${base}/r/api/poll?since=${seq0}`, { headers: RH })).json();
   assert.ok(ev.events.some((e) => e.type === "progress" && e.n === first && e.batch === b.batch), "the device hears progress on its batch");
+  assert.ok(ev.events.every((e) => e.batch === b.batch), "and nothing session-wide");
+  const prog = await (await fetch(`${base}/r/api/progress`, { headers: RH })).json();
+  assert.equal(prog.batches.find((x) => x.batch === b.batch).progress[first].message, "red now", "a reconnecting window gets where the batch stands");
+  const fake = Buffer.concat([Buffer.from(PNG1, "base64").subarray(0, 33), Buffer.from("<script>not a png</script>")]).toString("base64");
+  const nf = (await (await post("/r/api/numbers", { count: 1 }, RH)).json()).first;
+  const fr = await (await post("/r/api/batch", { url: "https://example.com/p", notes: [note(nf, "f1", "x")], overview: fake }, RH)).json();
+  assert.match((await c2.callTool({ name: "annotate_pull", arguments: {} })).content[0].text, /overview: none/, "a header-only PNG is not kept");
+  void fr;
   await c2.callTool({ name: "annotate_done", arguments: { summary: "ok", batch: b.batch } });
   assert.ok(!fs.existsSync(crops[0]), "done removes the batch's pictures");
   await c2.callTool({ name: "annotate_remote", arguments: { action: "revoke" } });
@@ -209,6 +221,12 @@ const spawnServer = (env) => {
   const pr = await new Promise((resolve, reject) => { const r = https.request({ host: "127.0.0.1", port, path: "/r/pair", method: "POST", ca, headers: { "Content-Type": "application/json" } }, (res) => { res.resume(); resolve(res.headers["set-cookie"] || []); }); r.on("error", reject); r.end(JSON.stringify({ code: code.code })); });
   assert.match(String(pr), /; Secure/, "device cookie is Secure over https");
   assert.equal((await tlsGet("/r/", { headers: { Host: "evil.example" }, checkServerIdentity: () => undefined })).status, 403, "foreign Host refused");
+  assert.ok(page.body.includes(pair.certificate.fingerprint_sha256), "the pairing page shows the fingerprint too");
+  // A choice that fails to start is not remembered.
+  const busy = http.createServer().listen(0, "127.0.0.1"); await new Promise((r) => busy.once("listening", r));
+  await assert.rejects(c3.callTool({ name: "annotate_remote", arguments: { bind: "127.0.0.1", port: busy.address().port } }), /taken/, "a taken port is refused");
+  busy.close();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(CFG_HOME, "claude-annotate", "config.json"), "utf8")).remote.port, port, "and not saved");
   await c3.callTool({ name: "annotate_remote", arguments: { action: "revoke" } });
   await c3.close();
 }

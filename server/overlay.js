@@ -96,9 +96,11 @@
   const REMOTE = !!CFG.remote;
   const ORIGIN = REMOTE ? String(CFG.remote.origin || "") : "";
   const local = { pages: new Map(), batches: new Set(), done: new Set() };
+  // The counts of the page in view: Send in remote mode sends this page only.
   function localTotals() {
     let n = 0, s = 0, pages = 0, unsent = 0, open = 0;
-    for (const [, p] of local.pages) {
+    for (const [u, p] of local.pages) {
+      if (u !== pageUrl()) continue;
       if (!p.notes.length && !p.shapes.length) continue;
       pages++; n += p.notes.length; s += p.shapes.length;
       unsent += p.notes.filter((x) => !x.batch).length + p.shapes.filter((x) => !x.batch).length;
@@ -106,6 +108,7 @@
     }
     return { notes: n, shapes: s, pages, unsent, open, batches: local.batches.size };
   }
+  const unsentOn = (u) => { const p = local.pages.get(u); return p ? p.notes.filter((x) => !x.batch).length + p.shapes.filter((x) => !x.batch).length : 0; };
   async function localReq(method, p, body) {
     if (method === "GET" && p.startsWith("/state")) {
       const st = local.pages.get(new URLSearchParams(p.split("?")[1] || "").get("url")) || { shapes: [], notes: [] };
@@ -909,6 +912,7 @@ svg.ink g.draft { opacity: .9; }
   function sendLabel() {
     const unsent = totals.unsent;
     if (phase === "sending") return { label: "Sending…", cls: "sending", disabled: true };
+    if (REMOTE && phase === "sent" && totals.open > 0 && unsent === 0 && !liveGateway()) return { label: "Show progress", cls: "", disabled: false };
     if (phase === "sent" && totals.open > 0 && unsent === 0) return { label: "Claude is on it", cls: "sent", disabled: true };
     if (phase === "done" && unsent === 0) return { label: "All done", cls: "done", disabled: true };
     if (unsent === 0 && totals.notes + totals.shapes === 0) return { label: "Send to Claude", cls: "", disabled: true };
@@ -1081,7 +1085,9 @@ svg.ink g.draft { opacity: .9; }
   let currentUrl = pageUrl();
   function onUrlChange() {
     if (pageUrl() === currentUrl) return;
+    const left = currentUrl;
     currentUrl = pageUrl();
+    if (REMOTE && unsentOn(left)) { let where = left; try { where = new URL(left).pathname; } catch { /* keep it */ } toast(`Unsent marks wait on ${where}. Go back there to send them.`); }
     closePopover();
     selected = null;
     hydrate();
@@ -1318,14 +1324,28 @@ svg.ink g.draft { opacity: .9; }
     onEvent(m);
   }
   const plain = (x) => JSON.parse(JSON.stringify(x));
+  const liveGateway = () => [...gateways].some((w) => !w.closed);
+  // The Send window carries progress back. If it was closed, a new one picks up where things stand.
+  function remoteWatch() {
+    const open = [...local.batches].filter((b) => !local.done.has(b));
+    let w = null;
+    try { w = window.open(`${ORIGIN}/r/send?watch=1`, `ca-send-${uid()}`); } catch { w = null; }
+    if (!w) { toast("This browser blocked the Annotate window. Allow pop-ups for this site and tap again."); return; }
+    gateways.add(w);
+    renderToolbar();
+    fromGateway(w, ["ca-ready"], 10 * 60 * 1000).then(() => w.postMessage({ type: "ca-watch", batches: open }, ORIGIN)).catch(() => {});
+  }
+  setInterval(() => { if (REMOTE && phase === "sent") { for (const w of gateways) if (w.closed) gateways.delete(w); renderToolbar(); } }, 1000);
+  if (REMOTE) window.addEventListener("beforeunload", (e) => { if (unsentOn(pageUrl())) { e.preventDefault(); e.returnValue = ""; } }); // marks live only in this page until Send
   function remoteSend() {
     if (phase === "sending") return;
     if (!popover.classList.contains("hidden")) commitPopover();
     const ns = notes.filter((n) => !n.batch), ss = shapes.filter((s) => !s.batch);
+    if (!ns.length && !ss.length && phase === "sent" && !liveGateway()) { remoteWatch(); return; }
     if (!ns.length && !ss.length) { toast("Draw something or drop a note first."); return; }
     // Opened right away, inside the tap: browsers block windows opened later.
     let w = null;
-    try { w = window.open(`${ORIGIN}/r/send`, "claude-annotate-send"); } catch { w = null; }
+    try { w = window.open(`${ORIGIN}/r/send`, `ca-send-${uid()}`); } catch { w = null; } // a fresh name: no other script can look the window up by it
     if (!w) { toast("This browser blocked the Annotate window. Allow pop-ups for this site and tap Send again."); return; }
     gateways.add(w);
     phase = "sending";
