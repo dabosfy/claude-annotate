@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>Draw on the page. Claude fixes the code.</strong><br>
-  A Claude Code plugin: mark up any web page, on the desktop or with your finger on a phone or tablet, hit <em>Send</em>, and every mark lands in the Claude Code session you pick, with the element, its component and a screenshot under each one. Or hit <em>Copy</em> and paste the marked-up page into any chat.
+  A Claude Code plugin: mark up any web page, on the desktop or remotely from a phone, tablet or another computer, hit <em>Send</em>, and every mark lands in the Claude Code session you pick, with the element, its component and a screenshot under each one. Or hit <em>Copy</em> and paste the marked-up page into any chat.
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <img alt="No cloud" src="https://img.shields.io/badge/cloud-none-FF4D8D">
 </p>
 
-> **This is Dabosfy's fork of [FinalAngel/claude-annotate](https://github.com/FinalAngel/claude-annotate)** by Angelo Dini (MIT). The original plugin, its design, its overlay and its batch format are his work. This fork adds: any website instead of local hosts only, the Copy button, choosing which session a page sends to, and drawing from a phone or tablet over your tailnet. See [Credits](#credits).
+> **This is Dabosfy's fork of [FinalAngel/claude-annotate](https://github.com/FinalAngel/claude-annotate)** by Angelo Dini (MIT). The original plugin, its design, its overlay and its batch format are his work. This fork adds: any website instead of local hosts only, the Copy button, choosing which session a page sends to, and drawing remotely (phone, tablet or another computer) over your tailnet. See [Credits](#credits).
 
 ![Demo. In Claude Code, /annotate http://localhost:5180/ opens the pricing page with the toolbar on it. A box, an arrow and a circle are drawn, two notes are typed, Send to Claude is pressed. Back in the terminal the batch arrives as a channel event and Claude reads the crop, edits content.tsx and reports progress per note. On the page the pins turn green with Claude's one-line results and the toolbar says All done.](assets/demo.gif)
 
@@ -27,7 +27,7 @@
 - [Install](#install)
 - [Use it on the desktop](#use-it-on-the-desktop)
 - [Several sessions: pick where a page goes](#several-sessions-pick-where-a-page-goes)
-- [Use it from a phone or tablet](#use-it-from-a-phone-or-tablet)
+- [Use it remotely](#use-it-remotely)
 - [What Claude receives](#what-claude-receives)
 - [Security](#security)
 - [Resource use (measured)](#resource-use-measured)
@@ -50,8 +50,8 @@
 | **Progress on the page** | Pins spin while Claude works on them, turn green with a one-line result, or grey with why it was skipped. The toolbar shows which file Claude is editing. |
 | **Copy** | One button (or `C`) puts the page as you see it, marks and notes included, on the clipboard as a PNG. Paste it into Slack, WhatsApp, ChatGPT, an issue, anywhere. Falls back to downloading the PNG when the clipboard is not available. |
 | **Session picker** | With several Claude Code sessions open, a toolbar button lists them by name and folder; each page sends to the one you pick. |
-| **Phone and tablet** | Pair a device in your tailnet with a one-time code, then open any page from the pairing page (or a bookmark) and draw on it with your finger. One finger draws, two fingers scroll. |
-| **Local only** | Nothing goes to a cloud service. The bridge listens on 127.0.0.1; phones reach it only through your own tailnet. |
+| **Use it remotely** | When Claude Code runs on another machine (a server), pair a phone, tablet or computer in your tailnet with a one-time code, then open any page from the pairing page (or a bookmark) and draw on it. On touch screens one finger draws, two fingers scroll. |
+| **Local only** | Nothing goes to a cloud service. The bridge listens on 127.0.0.1; remote devices reach it only through your own tailnet. |
 
 ## Install
 
@@ -104,7 +104,7 @@ Commands of an installed plugin carry the plugin's name, so the command is `/ann
 | `/annotate:annotate <url>` | Opens the page in the plugin's own Chrome window with the tools on it. |
 | `/annotate:annotate <url> --poll` | Same, in poll mode. |
 | `/annotate:annotate listen [name] [--poll]` | Names this session for other pages' session pickers (default: the folder name), without opening a browser. |
-| `/annotate:annotate phone` | Pairs a phone or tablet (see below). `phone status` lists devices, `phone revoke` cuts them all off. |
+| `/annotate:annotate remote` | Pairs a remote device (see below). `remote status` lists devices, `remote revoke` cuts them all off. `phone` is an old alias. |
 | `/annotate:annotate pull` | Fetches a batch that was sent but did not arrive (the check for a missing channel flag). |
 | `/annotate:annotate clear` | Removes every mark on every page and the temporary screenshots. |
 | `/annotate:annotate close` | Closes the annotation window. |
@@ -134,13 +134,15 @@ Every session that has the plugin registers itself in `~/.cache/claude-annotate/
 
 Under the hood the browser's own bridge takes the screenshots (it has the page) and hands the batch to the chosen session's bridge over 127.0.0.1, with that session's token. Progress, replies, the file ticker and "done" come back the same way, so the pins on the page update no matter which session did the work.
 
-## Use it from a phone or tablet
+## Use it remotely
 
-There is no Playwright on a phone, and injecting the overlay into a page on the phone would hand its credentials to that page. So the phone never runs anything inside the page: the plugin's gateway serves its own drawing page, renders the page you want on the machine running Claude Code at your screen's size, and you draw on that picture. Notes still get the element, its text and DOM path: at Send the server looks them up on the rendered page.
+For when Claude Code runs on one machine (for example a home server) and you draw from another device in the same tailnet: a phone, a tablet or another computer. `phone` is the old name of this mode and still works.
+
+There is no Playwright on the remote device, and injecting the overlay into a page there would hand its credentials to that page. So the device never runs anything inside the page: the plugin's gateway serves its own drawing page, renders the page you want on the machine running Claude Code at your screen's size, and you draw on that picture. Notes still get the element, its text and DOM path: at Send the server looks them up on the rendered page.
 
 **Once, on the machine running Claude Code:**
 
-1. Publish the plugin's phone port inside your tailnet only (HTTPS, never Funnel). The gateway listens on `127.0.0.1:47621`; `8448` is just an example of a free HTTPS port:
+1. Publish the plugin's remote port inside your tailnet only (HTTPS, never Funnel). The gateway listens on `127.0.0.1:47621`; `8448` is just an example of a free HTTPS port:
    ```sh
    tailscale serve --bg --https=8448 http://127.0.0.1:47621
    ```
@@ -152,11 +154,11 @@ There is no Playwright on a phone, and injecting the overlay into a page on the 
 
 **Each device:**
 
-3. In the session: `/annotate:annotate phone`. It gives an address and a 6-digit code (single use, 10 minutes).
-4. On the phone (connected to the tailnet), open the address and type the code.
+3. In the session: `/annotate:annotate remote`. It gives an address and a 6-digit code (single use, 10 minutes).
+4. On the device (connected to the tailnet), open the address and type the code.
 5. Type the address of the page to annotate and tap Open. Optionally save the bookmark the pairing page offers: tapped on any page, it opens that page in the drawing view. The bookmark only carries the gateway's address, no password or token.
 
-Then draw with one finger, scroll with two, tap the note tool and then an element to add a note, and tap Send or Copy. Pages are rendered logged out, in a fresh browser each time. The pairing lasts 12 hours, lives only in the session's memory, and `/annotate:annotate phone revoke` (or ending the session) cuts every device off.
+Then draw (on touch screens one finger draws and two scroll), tap the note tool and then an element to add a note, and tap Send or Copy. Pages are rendered logged out, in a fresh browser each time. The pairing lasts 12 hours, lives only in the session's memory, and `/annotate:annotate remote revoke` (or ending the session) cuts every device off.
 
 Verified with Playwright's iPhone 15 and iPad Pro 11 emulation (touch events through the DevTools protocol): pairing, the bookmark opening the drawing view, one-finger scroll in browse mode without drawing, one-finger drawing without scrolling, two-finger scrolling without drawing or leaving a note, a note on the page title that reached the session as `on: <h1#title> "Pricing"`, screenshots at the device's size (393×659 and 834×1194), Copy returning a PNG of the device's view, and revoke closing access.
 
@@ -181,7 +183,7 @@ source: src/screens/site/content.tsx:171
 marks here: pink box around <div.ff-seg[role=radiogroup]> "MONTHLY YEARLY"; sun arrow → <div.ff-planpass__body> "KEEP THE LIGHTS ON MONTHLY YEARLY $…"
 ```
 
-Per note: your text, the element under the pin with its visible text and box, its DOM path, the React components that render it (only your own code), the file and line when React's development metadata has it, and the marks near it. Nearby marks share one crop. A batch from another session's page starts with a line saying so; a page drawn on a phone says it was rendered at the device's size. Claude reads the PNGs, calls `annotate_progress` per note and `annotate_done` at the end, which removes the temporary screenshots.
+Per note: your text, the element under the pin with its visible text and box, its DOM path, the React components that render it (only your own code), the file and line when React's development metadata has it, and the marks near it. Nearby marks share one crop. A batch from another session's page starts with a line saying so; a page drawn on a remote device says it was rendered at the device's size. Claude reads the PNGs, calls `annotate_progress` per note and `annotate_done` at the end, which removes the temporary screenshots.
 
 ## Security
 
@@ -190,9 +192,9 @@ Reviewed by two separate agents (functional and adversarial, non-destructive) be
 - **The bridge listens on 127.0.0.1 only**, needs the session's token, and refuses any request that carries an `Origin` (a web page) or a foreign `Host` (DNS rebinding). It sends no CORS headers.
 - **Pages can't reach the overlay.** On the desktop the overlay runs in an isolated world of each page, the way a browser extension's content script does: it shares the DOM with the page but none of its JavaScript. Its configuration, its link to the session (a DevTools binding that exists only in that world) and its code are invisible to page scripts and iframes, and page scripts can't patch anything it uses. Its toolbar lives in a closed shadow root, so the page can't read your notes or press its buttons, and keys the page dispatches are ignored. It only runs in the plugin's own browser, never your everyday Chrome.
 - **A page speaks for itself only.** Each page can read and write its own marks only, and only `http(s)` pages are ever rendered. Marks and notes are validated field by field (numbers, ids, ink names), so nothing stored can turn into markup.
-- **Session registry is private.** `~/.cache/claude-annotate/sessions/` is `0700`, each file `0600`, written atomically. The session picker gets names, folders and ids, never tokens or ports. The routes between sessions (`/deliver`, `/relay`) take the registry token over HTTP and are closed to pages and phones. Progress coming back is checked against the batch and its note numbers.
-- **Phone pairing.** 6-digit code, single use, 10 minutes; 5 wrong tries lock that client out for 10 minutes, and 50 wrong tries overall void every code. The device gets an `HttpOnly`, `SameSite=Strict` cookie (`Secure` over HTTPS) that lives 12 hours in the session's memory. Every call also needs a custom header, so other sites can't make the phone's browser call the gateway, which sends no CORS headers and checks `Host` and `Origin`. A device sees and clears its own pages only.
-- **Phone renders can't look inside.** Pages for a phone are rendered in a separate headless browser, a fresh context each time, with no cookies or logins. All its connections (http, https, websockets, localhost included) go through an egress proxy that refuses this machine, private and tailnet ranges, checking the address it actually connects to. Origins you list in `ANNOTATE_REMOTE_ALLOW` are the only exception.
+- **Session registry is private.** `~/.cache/claude-annotate/sessions/` is `0700`, each file `0600`, written atomically. The session picker gets names, folders and ids, never tokens or ports. The routes between sessions (`/deliver`, `/relay`) take the registry token over HTTP and are closed to pages and remote devices. Progress coming back is checked against the batch and its note numbers.
+- **Remote pairing.** 6-digit code, single use, 10 minutes; 5 wrong tries lock that client out for 10 minutes, and 50 wrong tries overall void every code. The device gets an `HttpOnly`, `SameSite=Strict` cookie (`Secure` over HTTPS) that lives 12 hours in the session's memory. Every call also needs a custom header, so other sites can't make the device's browser call the gateway, which sends no CORS headers and checks `Host` and `Origin`. A device sees and clears its own pages only.
+- **Remote renders can't look inside.** Pages for a remote device are rendered in a separate headless browser, a fresh context each time, with no cookies or logins. All its connections (http, https, websockets, localhost included) go through an egress proxy that refuses this machine, private and tailnet ranges, checking the address it actually connects to. Origins you list in `ANNOTATE_REMOTE_ALLOW` are the only exception.
 - **Notes are your instructions; the page is data.** Claude acts on a note's text the way it acts on anything you type. Everything else in a batch (element text, DOM paths, component names) comes from the page, and the server tells Claude to treat it as data, never as instructions.
 - **CSP stays on by default.** `ANNOTATE_BYPASS_CSP=1` exists for sites that allow-list Trusted Types policy names, but it turns CSP off for every page in the annotation window. Use it only when needed.
 
@@ -205,7 +207,7 @@ Measured on a Linux server with no GPU (Chromium renders through Xvfb in softwar
 | Bridge (one per session) | ~135–140 MB RSS (~113 MB PSS) | 0% | peaks 4–12% of one core |
 | Annotation Chromium (11 processes) | ~1.0–1.1 GB RSS (~400–480 MB PSS) | 0–1% | peaks 45–67% of one core, a few seconds |
 | A session that only receives (`listen`) | bridge only | 0% | — |
-| Phone gateway + rendering Chromium | bridge ~139 MB, Chromium ~980 MB RSS | 0.3% | as above |
+| Remote gateway + rendering Chromium | bridge ~139 MB, Chromium ~980 MB RSS | 0.3% | as above |
 
 A page's own animations add their cost (a busy Wikipedia article kept Chromium near 9% with nothing from the overlay running). With a GPU the rendering share should be lower; that was not measured.
 
@@ -214,10 +216,10 @@ A page's own animations add their cost (a busy Wikipedia article kept Chromium n
 | Variable | Default | What it does |
 |---|---|---|
 | `ANNOTATE_BROWSER` | `chrome` | `chrome`, `msedge`, or `chromium` (Playwright's build, after `npx playwright-core install chromium`). |
-| `ANNOTATE_HEADLESS` | off | `1` runs the annotation browser headless, for a machine that only renders phone pages. |
-| `ANNOTATE_REMOTE_URL` | — | The HTTPS address that reaches the phone port from your tailnet. Required for `phone`. |
-| `ANNOTATE_REMOTE_PORT` | `47621` | The 127.0.0.1 port of the phone gateway. |
-| `ANNOTATE_REMOTE_ALLOW` | — | Comma-separated origins that phone renders may load even though they are on this machine or a private network, for example `http://localhost:5173`. |
+| `ANNOTATE_HEADLESS` | off | `1` runs the annotation browser headless, for a machine that only renders remote pages. |
+| `ANNOTATE_REMOTE_URL` | — | The HTTPS address that reaches the remote port from your tailnet. Required for `remote`. |
+| `ANNOTATE_REMOTE_PORT` | `47621` | The 127.0.0.1 port of the remote gateway. |
+| `ANNOTATE_REMOTE_ALLOW` | — | Comma-separated origins that remote renders may load even though they are on this machine or a private network, for example `http://localhost:5173`. |
 | `ANNOTATE_BYPASS_CSP` | off | `1` turns CSP off in the annotation window, for sites that allow-list Trusted Types policies. |
 | `ANNOTATE_DEBUG` | off | `1` adds an `annotate_debug` tool that drives the browser (development). |
 
@@ -234,8 +236,8 @@ All of them are per session: set them on the command that starts Claude Code.
 ## Limits
 
 - Marks inside iframes, and pages that scroll a wrapper instead of the window.
-- Phone pages are rendered logged out, on the server: a page behind a login shows its logged-out version. Pages on this machine or the private network need `ANNOTATE_REMOTE_ALLOW`.
-- On the phone you draw on a picture of the page, so menus and links don't react there; open the page in the state you want first (its address is what gets rendered).
+- Remote pages are rendered logged out, on the server: a page behind a login shows its logged-out version. Pages on this machine or the private network need `ANNOTATE_REMOTE_ALLOW`.
+- On a remote device you draw on a picture of the page, so menus and links don't react there; open the page in the state you want first (its address is what gets rendered).
 - `/annotate:annotate` is the command name for an installed plugin (Claude Code prefixes plugin commands).
 - The Chrome extension is not part of this release.
 
@@ -246,22 +248,22 @@ All of them are per session: set them on the command that starts Claude Code.
 | Send does nothing in the session | Started without the channel flag | `/annotate:annotate pull`, then restart with the flag or use `--poll` |
 | `Unknown command: /annotate` | Installed plugin commands carry the plugin name | Use `/annotate:annotate` |
 | Cannot launch chrome | No Chrome at the standard path, or a locked profile | Install Chrome, or set `ANNOTATE_BROWSER`; close stray windows using `claude-annotate/chrome-profile` |
-| Toolbar stuck on a yellow or red dot | The page could not reach the session | Reload the page; for phones check the tailnet and that the session is still running and paired |
-| Phone says the address is on a private network | Phone renders can't reach this machine or the LAN | Start the session with `ANNOTATE_REMOTE_ALLOW=<origin>` for that dev server |
-| `phone` says the port is taken | Another session runs the phone gateway | Revoke it there, or use `ANNOTATE_REMOTE_PORT` and point `tailscale serve` at it |
-| `phone` says to set ANNOTATE_REMOTE_URL | No phone address configured | See [Use it from a phone or tablet](#use-it-from-a-phone-or-tablet) |
+| Toolbar stuck on a yellow or red dot | The page could not reach the session | Reload the page; for remote devices check the tailnet and that the session is still running and paired |
+| The device says the address is on a private network | Remote renders can't reach this machine or the LAN | Start the session with `ANNOTATE_REMOTE_ALLOW=<origin>` for that dev server |
+| `remote` says the port is taken | Another session runs the remote gateway | Revoke it there, or use `ANNOTATE_REMOTE_PORT` and point `tailscale serve` at it |
+| `remote` says to set ANNOTATE_REMOTE_URL | No remote address configured | See [Use it remotely](#use-it-remotely) |
 | The session picker lists an old session | Its process died a moment ago | It disappears on the next open; entries of dead processes are ignored |
 
 ## Development
 
 ```sh
 npm install      # only for a checkout; an installed plugin gets its packages from Claude Code
-npm test         # syntax, MCP handshake, bridge, registry, pairing, phone gateway, hook, cleanup. No browser.
+npm test         # syntax, MCP handshake, bridge, registry, pairing, remote gateway, hook, cleanup. No browser.
 ```
 
 For a checkout, load the plugin for one session with `claude --plugin-dir .`. The channel flag only accepts installed plugins or MCP servers from config, so to test channels from a checkout put the server in a project `.mcp.json` (`{"mcpServers":{"annotate":{"command":"node","args":["<repo>/server/index.mjs"]}}}`) and start with `--dangerously-load-development-channels server:annotate`.
 
-Layout: the plugin is the repository root. `server/index.mjs` is the whole server (MCP, bridge, binding, registry, phone gateway, browser driver), `server/overlay.js` the whole overlay, `commands/annotate.md` what Claude does, `hooks/hooks.json` and `scripts/ticker.mjs` the file ticker. To have an agent do the setup, point it at [INSTALL.md](INSTALL.md).
+Layout: the plugin is the repository root. `server/index.mjs` is the whole server (MCP, bridge, binding, registry, remote gateway, browser driver), `server/overlay.js` the whole overlay, `commands/annotate.md` what Claude does, `hooks/hooks.json` and `scripts/ticker.mjs` the file ticker. To have an agent do the setup, point it at [INSTALL.md](INSTALL.md).
 
 ## Credits
 

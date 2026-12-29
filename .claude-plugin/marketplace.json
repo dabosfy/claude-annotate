@@ -3,12 +3,12 @@
   "owner": {
     "name": "Dabosfy"
   },
-  "description": "Dabosfy's fork of Claude Annotate (Angelo Dini, MIT): draw on any page, from desktop or phone, and send it into the Claude Code session you pick.",
+  "description": "Dabosfy's fork of Claude Annotate (Angelo Dini, MIT): draw on any page, from the desktop or remotely from another device, and send it into the Claude Code session you pick.",
   "plugins": [
     {
       "name": "annotate",
       "displayName": "Claude Annotate (Dabosfy fork)",
-      "description": "/annotate:annotate <url> opens any page with drawing and note tools; /annotate:annotate phone pairs a phone or tablet in your tailnet. Send pushes screenshots, notes and element context into the session the page points at; Copy puts an image on the clipboard.",
+      "description": "/annotate:annotate <url> opens any page with drawing and note tools; /annotate:annotate remote pairs another device in your tailnet (phone, tablet or computer). Send pushes screenshots, notes and element context into the session the page points at; Copy puts an image on the clipboard.",
       "source": "./"
     }
   ]

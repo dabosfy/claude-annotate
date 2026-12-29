@@ -39,7 +39,7 @@ assert.match(client.getInstructions() || "", /annotate_progress/, "instructions 
 console.log("✓ channel capability + instructions");
 
 const names = (await client.listTools()).tools.map((t) => t.name).sort();
-assert.deepEqual(names, ["annotate_clear", "annotate_close", "annotate_done", "annotate_listen", "annotate_open", "annotate_phone", "annotate_progress", "annotate_pull", "annotate_reply", "annotate_screenshot", "annotate_wait"]);
+assert.deepEqual(names, ["annotate_clear", "annotate_close", "annotate_done", "annotate_listen", "annotate_open", "annotate_progress", "annotate_pull", "annotate_remote", "annotate_reply", "annotate_screenshot", "annotate_wait"]);
 console.log("✓ 11 tools, no debug tool without ANNOTATE_DEBUG");
 
 const pull = await client.callTool({ name: "annotate_pull", arguments: {} });
@@ -109,15 +109,15 @@ assert.match(relayFail.content[0].text, /didn't answer/, "a failed relay is repo
 assert.equal((await fetch(`${endpoint}/relay`, { method: "POST", headers: H, body: JSON.stringify({ from: "peer0001", batch: 999, event: { type: "done" } }) })).status, 404, "relay for an unknown batch rejected");
 console.log("✓ registry is private, sessions list, target, listen, deliver, relay guard");
 
-// Phone gateway: off without ANNOTATE_REMOTE_URL; tested on a second server that has one.
-await assert.rejects(client.callTool({ name: "annotate_phone", arguments: {} }), /ANNOTATE_REMOTE_URL/, "phone needs a remote url");
+// Remote gateway: off without ANNOTATE_REMOTE_URL; tested on a second server that has one.
+await assert.rejects(client.callTool({ name: "annotate_remote", arguments: {} }), /ANNOTATE_REMOTE_URL/, "remote needs a remote url");
 {
   const port = 47000 + Math.floor(Math.random() * 900);
   // Through a shell that stays around, so this server has its own parent and session file.
   const t2 = new StdioClientTransport({ command: "/bin/sh", args: ["-c", `"${process.execPath}" "${path.join(root, "server/index.mjs")}"; :`], env: { ...process.env, ANNOTATE_REMOTE_URL: `http://127.0.0.1:${port}`, ANNOTATE_REMOTE_PORT: String(port) }, stderr: "pipe" });
   const c2 = new Client({ name: "smoke2", version: "0.0.0" }, { capabilities: {} });
   await c2.connect(t2);
-  const pair = JSON.parse((await c2.callTool({ name: "annotate_phone", arguments: {} })).content[0].text);
+  const pair = JSON.parse((await c2.callTool({ name: "annotate_remote", arguments: {} })).content[0].text);
   assert.match(pair.code, /^\d{6}$/, "six-digit code");
   const base = `http://127.0.0.1:${port}`;
   const post = (p, b, h = {}) => fetch(base + p, { method: "POST", headers: { "Content-Type": "application/json", ...h }, body: JSON.stringify(b) });
@@ -126,7 +126,7 @@ await assert.rejects(client.callTool({ name: "annotate_phone", arguments: {} }),
   assert.equal((await post("/r/pair", { code: wrong })).status, 403, "wrong code rejected");
   for (let i = 0; i < 4; i++) await post("/r/pair", { code: wrong });
   assert.equal((await post("/r/pair", { code: pair.code })).status, 429, "five wrong codes lock that client out");
-  const pair2 = JSON.parse((await c2.callTool({ name: "annotate_phone", arguments: {} })).content[0].text);
+  const pair2 = JSON.parse((await c2.callTool({ name: "annotate_phone", arguments: {} })).content[0].text); // old name still works
   const okRes = await post("/r/pair", { code: pair2.code }, { "X-Forwarded-For": "100.64.0.9" });
   const ok = await okRes.json();
   assert.ok(ok.ok && /^javascript:/.test(ok.bookmarklet), "pairs and returns a bookmarklet");
@@ -147,25 +147,25 @@ await assert.rejects(client.callTool({ name: "annotate_phone", arguments: {} }),
   const rebound = await new Promise((resolve, reject) => http.get({ host: "127.0.0.1", port, path: "/r/api/state?url=x", headers: { ...RH, Host: "evil.example" } }, (r) => { r.resume(); resolve(r.statusCode); }).on("error", reject));
   assert.equal(rebound, 403, "foreign Host refused (rebinding)");
   assert.equal((await post("/r/api/deliver", { from: "x", batch: { content: "x" } }, RH)).status, 404, "peer routes closed to devices");
-  assert.equal((await fetch(`${base}/r/api/shot?u=${encodeURIComponent("http://127.0.0.1:1/")}&w=400&h=800`, { headers: RH })).status, 502, "phone renders refuse this machine");
-  assert.equal((await fetch(`${base}/r/api/shot?u=${encodeURIComponent("file:///etc/passwd")}`, { headers: RH })).status, 400, "phone renders http(s) only");
+  assert.equal((await fetch(`${base}/r/api/shot?u=${encodeURIComponent("http://127.0.0.1:1/")}&w=400&h=800`, { headers: RH })).status, 502, "remote renders refuse this machine");
+  assert.equal((await fetch(`${base}/r/api/shot?u=${encodeURIComponent("file:///etc/passwd")}`, { headers: RH })).status, 400, "remote renders http(s) only");
   for (const h of ["[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "[::127.0.0.1]", "[::ffff:a9fe:a9fe]", "[64:ff9b::7f00:1]", "100.100.1.1", "0.0.0.0"]) {
-    assert.equal((await fetch(`${base}/r/api/shot?u=${encodeURIComponent(`http://${h}:1/`)}&w=400&h=800`, { headers: RH })).status, 502, `phone renders refuse ${h}`);
+    assert.equal((await fetch(`${base}/r/api/shot?u=${encodeURIComponent(`http://${h}:1/`)}&w=400&h=800`, { headers: RH })).status, 502, `remote renders refuse ${h}`);
   }
-  await c2.callTool({ name: "annotate_phone", arguments: { action: "revoke" } });
+  await c2.callTool({ name: "annotate_remote", arguments: { action: "revoke" } });
   await assert.rejects(fetch(`${base}/r/api/state?url=x`, { headers: RH }), "revoke closes the gateway");
   await c2.close();
 }
 {
-  // address classification used by the phone egress proxy
+  // address classification used by the remote egress proxy
   const src = fs.readFileSync(path.join(root, "server/index.mjs"), "utf8");
-  const a = src.indexOf("const BLOCKED = "), b = src.indexOf("// Origins a phone page may still load");
+  const a = src.indexOf("const BLOCKED = "), b = src.indexOf("// Origins a remote page may still load");
   const net = await import("node:net");
   const privateIp = new Function("net", `${src.slice(a, b)}; return privateIp;`)(net.default);
   for (const ip of ["8.8.8.8", "93.184.215.14", "1.1.1.1", "2606:4700::1111"]) assert.equal(privateIp(ip), false, `${ip} is public`);
   for (const ip of ["127.0.0.1", "10.1.2.3", "100.64.0.1", "169.254.169.254", "192.168.1.1", "::1", "::ffff:7f00:1", "::ffff:127.0.0.1", "0:0:0:0:0:ffff:7f00:1", "::ffff:0:7f00:1", "::ffff:0:127.0.0.1", "0:0:0:0:ffff:0:7f00:1", "::ffff:7f00:0001", "::7f00:1", "64:ff9b::7f00:1", "2002:7f00:1::", "fd7a:115c:a1e0::1", "fe80::1%eth0"]) assert.equal(privateIp(ip), true, `${ip} is blocked`);
 }
-console.log("✓ phone gateway: pairing, one-time code, HttpOnly device cookie, token-free bookmarklet, CSRF/origin/host checks, no local renders, revoke");
+console.log("✓ remote gateway: pairing, one-time code, HttpOnly device cookie, token-free bookmarklet, CSRF/origin/host checks, no local renders, revoke");
 
 // The hook finds the session by parent pid and posts a status line: watch it arrive on the SSE stream.
 const events = await fetch(`${endpoint}/events?t=${token}`);

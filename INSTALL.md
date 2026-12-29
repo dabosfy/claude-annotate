@@ -53,7 +53,17 @@ Expected: a Chrome window opens on that URL with a floating toolbar at the botto
 
 If nothing arrives in the session within a few seconds, type `/annotate:annotate pull`. If a batch comes back, the channel is not active in this session: go back to step 3.
 
-## 5. Clean up
+## 5. Optional: use it remotely
+
+Only when the session runs on another machine (a server) and the person draws from a phone, tablet or another computer in the same tailnet. Ask the person before publishing any port.
+
+1. The gateway listens on `127.0.0.1:47621`. Publish it inside the tailnet only, over HTTPS, never Funnel, for example `tailscale serve --bg --https=8448 http://127.0.0.1:47621`.
+2. Start the session with `ANNOTATE_REMOTE_URL=https://<machine>.<tailnet>.ts.net:8448` (plus `ANNOTATE_BROWSER=chromium` and `ANNOTATE_HEADLESS=1` on a server without Chrome or a display).
+3. In the session: `/annotate:annotate remote`. It shows an address and a single-use code to type on the device. `remote status` lists devices; `remote revoke` cuts them all off. The old name `phone` still works.
+
+See "Use it remotely" in the README for details and the security model.
+
+## 6. Clean up
 
 `/annotate:annotate close` closes the window. Temporary screenshots are removed when Claude calls done, on Clear, and when the session ends. The Chrome profile stays in `~/.cache/claude-annotate/chrome-profile/` so logins persist; delete it to reset.
 

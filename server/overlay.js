@@ -3,7 +3,7 @@
  * Injected into every page of the annotation browser before the page's own scripts run, in an
  * isolated world (the way a browser extension's content script runs): it shares the DOM with the
  * page but not its JavaScript, so page scripts can't see the config, the bridge or this code.
- * On a phone it runs in the gateway's own drawing page instead. Everything lives in a
+ * On a remote device it runs in the gateway's own drawing page instead. Everything lives in a
  * Shadow DOM on a host appended to <html>, so the page's CSS never touches it and ours
  * never leaks out. Document coordinates everywhere, so marks stay put while scrolling.
  *
@@ -68,7 +68,7 @@
   const api = { ready: false };
   window.__claudeAnnotate = api;
 
-  // On the phone the overlay lives on the gateway's drawing page; the page it annotates comes from the config.
+  // On a remote device the overlay lives on the gateway's drawing page; the page it annotates comes from the config.
   const pageUrl = () => CFG.page || location.href;
   let shapes = []; // { id, type, color, ...geometry, ctx, batch }
   let notes = []; // { id, n, x, y, color, text, status, ctx, batch, result }
@@ -90,7 +90,7 @@
   // ---------------------------------------------------------------------------
   // Transport
   // ---------------------------------------------------------------------------
-  // Phone or tablet: the gateway's drawing page, same origin as /r/api. The device's cookie
+  // Remote device: the gateway's drawing page, same origin as /r/api. The device's cookie
   // (HttpOnly) authenticates; the header makes any cross-origin call need a preflight nobody answers.
   const REMOTE = !!CFG.remote;
   const view = () => ({ w: innerWidth, h: innerHeight, x: scrollX, y: scrollY });
@@ -1373,7 +1373,7 @@ svg.ink g.draft { opacity: .9; }
         wigglePins(70);
         break;
       case "clear":
-        if (Array.isArray(m.urls) && !m.urls.includes(pageUrl())) { hydrate(); break; } // a phone cleared its own pages only
+        if (Array.isArray(m.urls) && !m.urls.includes(pageUrl())) { hydrate(); break; } // a remote device cleared its own pages only
         shapes = []; notes = []; selected = null; phase = "idle"; undo.length = 0; redo.length = 0;
         totals = { notes: 0, shapes: 0, pages: 0, unsent: 0, open: 0, batches: 0 };
         closePopover(); renderInk(); renderPins(); renderToolbar();
@@ -1384,7 +1384,7 @@ svg.ink g.draft { opacity: .9; }
   // ---------------------------------------------------------------------------
   // Public hooks for the server
   // ---------------------------------------------------------------------------
-  // Phone pages are drawn on a picture; at Send the server renders the real page and asks here
+  // Remote pages are drawn on a picture; at Send the server renders the real page and asks here
   // what is under each mark. Scrolls to each one, since hit testing only sees the viewport.
   api.contextFor = () => {
     const sx = scrollX, sy = scrollY, out = { notes: {}, shapes: {} };

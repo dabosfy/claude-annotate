@@ -1,6 +1,6 @@
 ---
 description: Open a web page (localhost or any site) with drawing and note tools; what you mark comes straight back into this session
-argument-hint: <url> [--poll] | listen [name] [--poll] | phone [revoke|status] | pull | clear | close
+argument-hint: <url> [--poll] | listen [name] [--poll] | remote [revoke|status] | pull | clear | close
 ---
 
 The user wants to give visual feedback on a running page. Arguments: `$ARGUMENTS`
@@ -12,7 +12,7 @@ until something arrives.
 ## Dispatch on the argument
 
 - `listen [name] [--poll]` → call `annotate_listen` with that name (if given) and `delivery: "poll"` only if `--poll` was given. Say one line: pages in any annotate browser can now pick this session by that name in the toolbar. In poll mode, go on as in "Poll mode only". Batches from another session's page arrive like any other.
-- `phone` → call `annotate_phone` (action pair). Give the user, in two short lines, the address to open on the phone and the 6-digit code (single use, 10 minutes), and say: after typing the code, open a page from there, or save the bookmark it offers and tap it on any page. If it fails because ANNOTATE_REMOTE_URL is not set, say that once in plain words. `phone revoke` → action revoke, confirm in one line. `phone status` → action status, list devices in one line each.
+- `remote` (old name `phone`, same thing) → call `annotate_remote` (action pair). It is for drawing from another device in the tailnet (phone, tablet or another computer) when this session runs on a different machine. Give the user, in two short lines, the address to open on the device and the 6-digit code (single use, 10 minutes), and say: after typing the code, open a page from there, or save the bookmark it offers and tap it on any page. If it fails because ANNOTATE_REMOTE_URL is not set, say that once in plain words. `remote revoke` (or `phone revoke`) → action revoke, confirm in one line. `remote status` (or `phone status`) → action status, list devices in one line each.
 - `pull` → call `annotate_pull` and handle what it returns like a channel event (see below). If it says empty, tell the user to hit Send on the page.
 - `clear` → call `annotate_clear`, confirm in one line.
 - `close` → call `annotate_close`, confirm in one line.
