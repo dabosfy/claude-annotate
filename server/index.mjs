@@ -189,7 +189,7 @@ async function launchBrowser() {
   await ready;
   await fsp.mkdir(PROFILE_DIR, { recursive: true });
   const opts = {
-    headless: false,
+    headless: process.env.ANNOTATE_HEADLESS === "1", // headless: a machine without a display that only renders phone pages
     viewport: null,
     ignoreDefaultArgs: ["--enable-automation"],
     args: ["--window-size=1440,1000", "--no-first-run", "--no-default-browser-check", "--disable-infobars"],
@@ -268,12 +268,14 @@ async function backgroundPage(ctx) {
   return ctx.newPage();
 }
 
-async function pageFor(url, fresh = false) {
+async function pageFor(url, fresh = false, view = null) {
   const ctx = await ensureBrowser();
   const live = ctx.pages().filter((p) => !p.isClosed());
-  const found = !fresh && live.find((p) => sameUrl(p.url(), url));
+  const found = !fresh && !view && live.find((p) => sameUrl(p.url(), url));
   if (found) return { page: found, temp: false };
   const page = await backgroundPage(ctx);
+  // A page drawn on a phone or tablet: lay it out at that screen's size so the marks land where they were drawn.
+  if (view) await page.setViewportSize({ width: view.w, height: view.h }).catch(() => {});
   await page.addInitScript("window.__CLAUDE_ANNOTATE_RENDER_ONLY__ = true;");
   await page.goto(url, { waitUntil: "networkidle", timeout: 30000 }).catch(() => {});
   await page.waitForFunction(() => window.__claudeAnnotate && window.__claudeAnnotate.ready, null, { timeout: 8000 }).catch(() => {});
@@ -402,6 +404,7 @@ function renderContent(batch, sections) {
   out += `Read the PNGs, then annotate_progress(note, working|done|skipped) per note and annotate_done(summary) at the end.\n`;
   sections.forEach((sec, i) => {
     out += `\n## Page ${i + 1} of ${sections.length} — ${sec.url}\n`;
+    if (sec.remote) out += `(drawn on a phone or tablet; rendered here at its screen size, logged out)\n`;
     out += `viewport ${sec.viewport.width}×${sec.viewport.height} · document ${sec.doc.w}×${sec.doc.h}\n`;
     out += `overview (${sec.fullPage ? "full page, tall" : "the visible window"}): ${sec.fullPath}\n`;
     const sortedNotes = [...sec.pageState.notes].sort((a, b) => a.n - b.n);
@@ -431,12 +434,13 @@ function renderContent(batch, sections) {
 }
 
 // The user's tab as they see it, with the overlay in capture mode (no toolbar, notes expanded).
-async function snapshotPage(url) {
-  const { page, temp } = await pageFor(url);
+async function snapshotPage(url, view = null) {
+  const { page, temp } = await pageFor(url, false, view);
   try {
     await page.evaluate(() => window.__claudeAnnotate && window.__claudeAnnotate.capture(true));
+    if (view) await page.evaluate(([x, y]) => scrollTo({ left: x, top: y, behavior: "instant" }), [view.x, view.y]); // what the phone shows
     await page.waitForTimeout(80);
-    return await shoot(page, { fullPage: temp, scale: "css", type: "png" });
+    return await shoot(page, { fullPage: temp && !view, scale: "css", type: "png" });
   } finally {
     await page.evaluate(() => window.__claudeAnnotate && window.__claudeAnnotate.capture(false)).catch(() => {});
     if (temp) await page.close().catch(() => {});
@@ -457,7 +461,9 @@ async function buildBatch(target = SESSION_ID) {
   let pi = 0;
   for (const [url, pageState] of pages) {
     pi++;
-    const { page, temp } = await pageFor(url);
+    const live = state.pages.get(url);
+    const view = live && live.remote ? live.view : null;
+    const { page, temp } = await pageFor(url, !!view, view);
     try {
       await page.evaluate(() => window.__claudeAnnotate && window.__claudeAnnotate.capture(true));
       await page.waitForTimeout(80);
@@ -476,7 +482,7 @@ async function buildBatch(target = SESSION_ID) {
         await shootRect(page, c.clip, p);
         shots.push({ ...c, path: p });
       }
-      sections.push({ url, viewport, doc, fullPath, fullPage: temp, shots, pageState });
+      sections.push({ url, viewport, doc, fullPath, fullPage: temp, shots, pageState, remote: !!view });
     } finally {
       await page.evaluate(() => window.__claudeAnnotate && window.__claudeAnnotate.capture(false)).catch(() => {});
       if (temp) await page.close().catch(() => {});
@@ -579,6 +585,11 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { name: { type: "string" }, delivery: { type: "string", enum: ["channel", "poll"] } } },
   },
   {
+    name: "annotate_phone",
+    description: "Draw from a phone or tablet in the tailnet. action 'pair' (default): opens the phone gateway (127.0.0.1 only; needs ANNOTATE_REMOTE_URL, the tailnet HTTPS address that reaches it) and returns a single-use 6-digit code and the address to open on the phone. 'status': paired devices. 'revoke': cut every device off and close the gateway.",
+    inputSchema: { type: "object", properties: { action: { type: "string", enum: ["pair", "status", "revoke"] } } },
+  },
+  {
     name: "annotate_progress",
     description: "Report progress on one note so the user sees it on the page. status: working | done | skipped. message: one short line (what changed, or why skipped).",
     inputSchema: { type: "object", properties: { note: { type: "integer" }, status: { type: "string", enum: ["working", "done", "skipped"] }, message: { type: "string" } }, required: ["note", "status"] },
@@ -635,6 +646,21 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   const args = req.params.arguments || {};
   switch (req.params.name) {
+    case "annotate_phone": {
+      const action = String(args.action || "pair");
+      if (action === "revoke") {
+        const n = remote.devices.size;
+        remote.devices.clear(); remote.codes.clear();
+        if (remote.server) { remote.server.close(); remote.server.closeAllConnections?.(); remote.server = null; }
+        return text({ ok: true, revoked: n, note: "Every paired device lost access and the phone gateway is closed." });
+      }
+      if (action === "status") {
+        return text({ ok: true, gateway: remote.server ? `127.0.0.1:${REMOTE_PORT} → ${REMOTE_URL}` : "off", devices: [...remote.devices.values()].map((d) => ({ id: d.id, name: d.name, since: new Date(d.createdAt).toISOString(), lastSeen: new Date(d.lastSeen).toISOString() })) });
+      }
+      await startRemote();
+      const code = newCode();
+      return text({ ok: true, open: `${REMOTE_URL}/r/`, code, expires_in_min: CODE_TTL_MS / 60000, note: "On the phone (in the tailnet): open the address, type the code, save the bookmark it gives, then tap it on any page. Single-use code. /annotate phone revoke cuts every device off." });
+    }
     case "annotate_listen": {
       if (args.name) state.name = cleanName(args.name) || state.name;
       if (args.delivery === "poll" || args.delivery === "channel") state.mode = args.delivery;
@@ -721,7 +747,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
     case "annotate_wait": {
       if (state.pending[0]) return text(takePending(state.pending[0]).content);
-      if (!context) return text({ status: "closed" });
+      // Closed only when nothing can produce a batch: no browser here, not listening for other
+      // sessions' pages, no phone gateway.
+      const receiving = () => !!context || state.listening || !!remote.server;
+      if (!receiving()) return text({ status: "closed" });
       const timeoutS = Math.min(Math.max(Number(args.timeout_s) || 1500, 5), 1700);
       const batch = await new Promise((resolve) => {
         const waiter = (b) => { clearTimeout(t); resolve(b); };
@@ -731,7 +760,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           resolve(null);
         }, timeoutS * 1000);
       });
-      if (!batch) return text({ status: context ? "timeout" : "closed", hint: "Call annotate_wait again." });
+      if (!batch) return text({ status: receiving() ? "timeout" : "closed", hint: "Call annotate_wait again." });
       return text(batch.content);
     }
     case "annotate_clear": {
@@ -800,7 +829,7 @@ function totals() {
 
 // One router for both transports: the HTTP bridge (localhost pages, the edit hook) and the
 // in-browser binding (every page; see exposeBridge). Returns { code, body }, body is an object or a PNG Buffer.
-async function route(method, pathname, params, body) {
+async function route(method, pathname, params, body, from = {}) {
   if (method === "GET" && pathname === "/state") {
     const page = params.get("url") || "";
     const p = state.pages.get(page) || { shapes: [], notes: [] };
@@ -813,6 +842,7 @@ async function route(method, pathname, params, body) {
     p.shapes = Array.isArray(body.shapes) ? body.shapes.slice(0, 500) : [];
     p.notes = Array.isArray(body.notes) ? body.notes.slice(0, 200) : [];
     for (const n of p.notes) if (n.n >= state.nextNote) state.nextNote = n.n + 1;
+    if (from.remote) { p.remote = true; p.view = cleanView(body.view) || p.view; }
     return { code: 200, body: { ok: true, totals: totals() } };
   }
   if (method === "POST" && pathname === "/note/next") {
@@ -898,7 +928,7 @@ async function route(method, pathname, params, body) {
     // One PNG of the page as the user sees it, marks and notes included, for the overlay's Copy button.
     const page = String(body.url || "");
     if (!page) return { code: 400, body: { ok: false, error: "url required" } };
-    try { return { code: 200, body: await snapshotPage(page) }; } catch (e) { return { code: 500, body: { ok: false, error: e.message } }; }
+    try { return { code: 200, body: await snapshotPage(page, from.remote ? cleanView(body.view) : null) }; } catch (e) { return { code: 500, body: { ok: false, error: e.message } }; }
   }
   if (method === "POST" && pathname === "/status") {
     broadcast({ type: "status", text: String(body.text || "").slice(0, 200) });
@@ -912,6 +942,109 @@ async function route(method, pathname, params, body) {
     return { code: 200, body: { ok: true } };
   }
   return { code: 404, body: { ok: false, error: "not found" } };
+}
+
+// ---------------------------------------------------------------------------
+// Phone and tablet gateway (opt-in, /annotate phone)
+// ---------------------------------------------------------------------------
+// A second listener, on 127.0.0.1 only. Reaching it from a phone is the job of `tailscale serve`
+// (HTTPS, tailnet only), set up by the person; ANNOTATE_REMOTE_URL is the address that gives.
+// No Playwright on the phone: a bookmarklet loads the overlay into the page, the overlay talks to
+// /r/api with a device token, and the screenshots are rendered here at the phone's screen size.
+const REMOTE_PORT = Number(process.env.ANNOTATE_REMOTE_PORT || 47621);
+const REMOTE_URL = (process.env.ANNOTATE_REMOTE_URL || "").replace(/\/+$/, "");
+const remote = {
+  server: null,
+  codes: new Map(), // one-time pairing code -> expiry (ms)
+  misses: 0, // wrong codes since the last good one; too many voids every code
+  devices: new Map(), // device token -> { id, name, createdAt, lastSeen }
+};
+const CODE_TTL_MS = 10 * 60 * 1000;
+const DEVICE_TTL_MS = 12 * 60 * 60 * 1000;
+const REMOTE_ROUTES = new Set(["GET /state", "PUT /state", "POST /note/next", "POST /send", "POST /copy", "POST /clear", "GET /sessions", "GET /target", "PUT /target", "GET /poll"]);
+function cleanView(v) {
+  if (!v || typeof v !== "object") return null;
+  const n = (x, lo, hi) => Math.round(clampN(Number(x) || 0, lo, hi));
+  const w = n(v.w, 200, 3000), h = n(v.h, 200, 3000);
+  return { w, h, x: n(v.x, 0, 1e6), y: n(v.y, 0, 1e6) };
+}
+function deviceFor(token) {
+  const d = token && remote.devices.get(String(token));
+  if (!d) return null;
+  if (Date.now() - d.createdAt > DEVICE_TTL_MS) { remote.devices.delete(String(token)); return null; }
+  d.lastSeen = Date.now();
+  return d;
+}
+function newCode() {
+  for (const [c, exp] of remote.codes) if (exp < Date.now()) remote.codes.delete(c);
+  const code = String(crypto.randomInt(0, 1e6)).padStart(6, "0");
+  remote.codes.set(code, Date.now() + CODE_TTL_MS);
+  return code;
+}
+function bookmarklet(token) {
+  const src = `${REMOTE_URL}/r/overlay.js?v=${VERSION}`;
+  return `javascript:(function(){if(window.__claudeAnnotate)return;window.__CLAUDE_ANNOTATE_REMOTE__={t:${JSON.stringify(token)}};var s=document.createElement("script");s.src=${JSON.stringify(src)};s.onload=function(){s.remove()};document.documentElement.appendChild(s)})()`;
+}
+const RCORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, X-Annot-Remote", "Access-Control-Max-Age": "600" };
+const PAIR_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Annotate · pair</title>
+<style>body{font:16px/1.4 system-ui,-apple-system,sans-serif;margin:0;padding:24px;background:#14111a;color:#f4f1f7}h1{font-size:20px}input,button,textarea{font:inherit;border-radius:12px;border:0;padding:12px 14px}input{width:9ch;letter-spacing:.2em;font-size:22px;text-align:center}button{background:#ff4d8d;color:#2a0a17;font-weight:700}textarea{width:100%;height:120px;margin-top:8px;font-size:12px;background:#221d2b;color:#f4f1f7}.muted{color:#a39fad;font-size:14px}ol{padding-left:20px}</style></head>
+<body><h1>Pair this device with Claude Code</h1><p class="muted">Type the 6-digit code that <b>/annotate phone</b> showed in the session.</p>
+<form id="f"><input id="c" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required> <button>Pair</button></form>
+<div id="out" hidden><p>Paired with <b id="who"></b>. Save this as a bookmark:</p><ol class="muted"><li>Copy the code below.</li><li>Bookmark any page, then edit the bookmark and paste it as the address. Name it "Annotate".</li><li>On any page, open bookmarks and tap "Annotate".</li></ol>
+<button id="cp" type="button">Copy bookmark code</button><textarea id="bm" readonly></textarea><p class="muted">Works for 12 hours or until the session revokes it.</p></div><p id="err" class="muted"></p>
+<script>
+f.onsubmit=async(e)=>{e.preventDefault();err.textContent="";const r=await fetch("pair",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:c.value,name:navigator.userAgent.slice(0,80)})});const j=await r.json().catch(()=>({}));if(!r.ok){err.textContent=j.error||"Didn't work";return}who.textContent=j.session;bm.value=j.bookmarklet;out.hidden=false;f.hidden=true};
+cp.onclick=async()=>{try{await navigator.clipboard.writeText(bm.value);cp.textContent="Copied"}catch{bm.select()}};
+</script></body></html>`;
+async function handleRemote(req, res) {
+  const url = new URL(req.url, "http://localhost");
+  const send = (code, obj, headers = {}) => { res.writeHead(code, { ...RCORS, "Content-Type": "application/json", "Cache-Control": "no-store", ...headers }); res.end(JSON.stringify(obj)); };
+  if (req.method === "OPTIONS") { res.writeHead(204, RCORS); return res.end(); }
+  if (req.method === "GET" && (url.pathname === "/r" || url.pathname === "/r/")) {
+    if (url.pathname === "/r") { res.writeHead(302, { Location: "/r/" }); return res.end(); }
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'", "X-Frame-Options": "DENY" });
+    return res.end(PAIR_PAGE);
+  }
+  if (req.method === "POST" && url.pathname === "/r/pair") {
+    const body = JSON.parse((await readBody(req)) || "{}");
+    const code = String(body.code || "").trim(), exp = remote.codes.get(code);
+    if (!exp || exp < Date.now()) {
+      if (++remote.misses >= 5) { remote.codes.clear(); remote.misses = 0; log("phone pairing: too many wrong codes, all codes voided"); }
+      return send(403, { ok: false, error: "Wrong or expired code. Run /annotate phone again for a new one." });
+    }
+    remote.codes.delete(code); // one use
+    remote.misses = 0;
+    const token = crypto.randomBytes(24).toString("hex");
+    const id = crypto.randomBytes(3).toString("hex");
+    remote.devices.set(token, { id, name: String(body.name || "device").slice(0, 80), createdAt: Date.now(), lastSeen: Date.now() });
+    log(`phone pairing: device ${id} paired`);
+    return send(200, { ok: true, session: state.name, device: id, bookmarklet: bookmarklet(token) });
+  }
+  if (req.method === "GET" && url.pathname === "/r/overlay.js") {
+    // The bookmarklet put the device token on window; take it off before anything else runs.
+    const boot = `(()=>{const R=window.__CLAUDE_ANNOTATE_REMOTE__;try{delete window.__CLAUDE_ANNOTATE_REMOTE__}catch(e){window.__CLAUDE_ANNOTATE_REMOTE__=undefined}if(R&&R.t)window.__CLAUDE_ANNOTATE__=${JSON.stringify({ remote: REMOTE_URL, version: VERSION })};if(R&&R.t)window.__CLAUDE_ANNOTATE__.token=R.t;})();\n`;
+    res.writeHead(200, { ...RCORS, "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-store" });
+    return res.end(boot + OVERLAY_SRC);
+  }
+  if (url.pathname.startsWith("/r/api/")) {
+    if (!deviceFor(req.headers["x-annot-remote"])) return send(403, { ok: false, error: "forbidden" });
+    const pathname = url.pathname.slice("/r/api".length);
+    if (!REMOTE_ROUTES.has(`${req.method} ${pathname}`)) return send(404, { ok: false, error: "not found" });
+    if (pathname === "/poll") return send(200, await pollEvents(Number(url.searchParams.get("since") ?? -1)));
+    const raw = req.method === "GET" ? "" : await readBody(req);
+    const out = await route(req.method, pathname, url.searchParams, JSON.parse(raw || "{}"), { remote: true });
+    if (Buffer.isBuffer(out.body)) { res.writeHead(out.code, { ...RCORS, "Content-Type": "image/png", "Cache-Control": "no-store" }); return res.end(out.body); }
+    return send(out.code, out.body);
+  }
+  return send(404, { ok: false, error: "not found" });
+}
+async function startRemote() {
+  if (remote.server) return;
+  if (!REMOTE_URL) throw new Error("Set ANNOTATE_REMOTE_URL to the HTTPS address that reaches 127.0.0.1:" + REMOTE_PORT + " from the phone (for example a tailnet-only `tailscale serve`), then restart the session.");
+  const srv = http.createServer((req, res) => handleRemote(req, res).catch((e) => { log(`remote error: ${e.message}`); try { res.writeHead(500); res.end(); } catch { /* gone */ } }));
+  await new Promise((resolve, reject) => { srv.once("error", reject); srv.listen(REMOTE_PORT, "127.0.0.1", resolve); });
+  remote.server = srv;
+  log(`phone gateway on 127.0.0.1:${REMOTE_PORT} for ${REMOTE_URL}`);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -965,6 +1098,7 @@ async function writeSessionFile() {
 }
 
 
+process.on("exit", () => { try { remote.server && remote.server.close(); } catch { /* ignore */ } });
 let cleaned = false;
 function cleanupSync() {
   if (cleaned) return;

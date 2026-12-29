@@ -88,6 +88,15 @@
   // Transport
   // ---------------------------------------------------------------------------
   const H = { "Content-Type": "application/json", "X-Annot-Token": CFG.token };
+  // Phone or tablet (bookmarklet): no Playwright, the bridge is reached over the tailnet with a
+  // device token, and the server renders screenshots at this screen's size.
+  const REMOTE = CFG.remote || null;
+  const view = () => ({ w: innerWidth, h: innerHeight, x: scrollX, y: scrollY });
+  const remoteReq = async (method, p, body, raw = false) => {
+    const r = await F(`${REMOTE}/r/api${p}`, { method, headers: { "Content-Type": "application/json", "X-Annot-Remote": CFG.token }, body: body ? JSON.stringify({ ...body, view: view() }) : undefined, cache: "no-store" });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || r.statusText); }
+    return raw ? r : r.json();
+  };
   const call = async (method, p, body) => {
     const r = await BRIDGE({ token: CFG.token, method, path: p, body });
     if (!r || r.code >= 400) throw new Error((r && r.body && r.body.error) || `error ${r ? r.code : "?"}`);
@@ -95,6 +104,7 @@
   };
   const req = async (method, p, body) => {
     if (BRIDGE) return (await call(method, p, body)).body;
+    if (REMOTE) return remoteReq(method, p, body);
     const r = await F(CFG.endpoint + p, { method, headers: H, body: body ? JSON.stringify(body) : undefined });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || r.statusText);
@@ -1028,7 +1038,21 @@ svg.ink g.draft { opacity: .9; }
     hydrate();
   }
 
+  // Touch: one finger draws, two fingers scroll the page (and cancel the stroke the first finger began).
+  const touches = new Map(); // pointerId -> [clientX, clientY]
+  let pan = null; // { x, y } midpoint of the two fingers
+  const mid = () => { const v = [...touches.values()]; return { x: (v[0][0] + v[1][0]) / 2, y: (v[0][1] + v[1][1]) / 2 }; };
   function onDown(e) {
+    if (e.pointerType === "touch" && mode === "draw") {
+      touches.set(e.pointerId, [e.clientX, e.clientY]);
+      if (touches.size >= 2) {
+        e.preventDefault();
+        if (draft) { draft = null; renderDraft(); }
+        if (drag && drag.kind === "shape") { translateShape(drag.s, drag.orig, 0, 0); renderShape(drag.s); drag = null; }
+        if (touches.size === 2) pan = mid();
+        return;
+      }
+    }
     if (mode !== "draw" || e.button !== 0) return;
     if (!popover.classList.contains("hidden")) { commitPopover(); }
     const [x, y] = toDoc(e);
@@ -1055,6 +1079,10 @@ svg.ink g.draft { opacity: .9; }
   }
   let drag = null; // { kind: "shape"|"pin", ... } while something is being moved
   function onMove(e) {
+    if (e.pointerType === "touch" && touches.has(e.pointerId)) {
+      touches.set(e.pointerId, [e.clientX, e.clientY]);
+      if (pan && touches.size === 2) { const m = mid(); scrollBy(pan.x - m.x, pan.y - m.y); pan = m; return; }
+    }
     if (drag && drag.kind === "shape") {
       const [x, y] = toDoc(e);
       const dx = x - drag.x, dy = y - drag.y;
@@ -1079,7 +1107,11 @@ svg.ink g.draft { opacity: .9; }
     }
     renderDraft();
   }
-  function onUp() {
+  function onUp(e) {
+    if (e && e.pointerType === "touch") {
+      touches.delete(e.pointerId);
+      if (pan) { if (touches.size < 2) pan = null; if (draft) { draft = null; renderDraft(); } return; } // the rest of a pan never becomes a stroke
+    }
     if (drag && drag.kind === "shape") {
       const d = drag; drag = null;
       host.classList.remove("dragging");
@@ -1157,6 +1189,7 @@ svg.ink g.draft { opacity: .9; }
     clearTimeout(saveTimer);
     const png = (async () => {
       try { await req("PUT", "/state", { url: pageUrl(), shapes, notes }); } catch { /* the overlay still has them */ }
+      if (REMOTE) return (await remoteReq("POST", "/copy", { url: pageUrl() }, true)).blob();
       if (BRIDGE) {
         const r = await call("POST", "/copy", { url: pageUrl() });
         const bin = atob(r.png), bytes = new Uint8Array(bin.length);
@@ -1253,7 +1286,7 @@ svg.ink g.draft { opacity: .9; }
   }
   function connectSse() {
     setLink("connecting");
-    if (BRIDGE) return pollEvents();
+    if (BRIDGE || REMOTE) return pollEvents();
     sse = new ES(`${CFG.endpoint}/events?t=${CFG.token}`);
     sse.onopen = () => setLink("on");
     sse.onerror = () => setLink("off");

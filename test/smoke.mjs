@@ -38,8 +38,8 @@ assert.match(client.getInstructions() || "", /annotate_progress/, "instructions 
 console.log("✓ channel capability + instructions");
 
 const names = (await client.listTools()).tools.map((t) => t.name).sort();
-assert.deepEqual(names, ["annotate_clear", "annotate_close", "annotate_done", "annotate_listen", "annotate_open", "annotate_progress", "annotate_pull", "annotate_reply", "annotate_screenshot", "annotate_wait"]);
-console.log("✓ 10 tools, no debug tool without ANNOTATE_DEBUG");
+assert.deepEqual(names, ["annotate_clear", "annotate_close", "annotate_done", "annotate_listen", "annotate_open", "annotate_phone", "annotate_progress", "annotate_pull", "annotate_reply", "annotate_screenshot", "annotate_wait"]);
+console.log("✓ 11 tools, no debug tool without ANNOTATE_DEBUG");
 
 const pull = await client.callTool({ name: "annotate_pull", arguments: {} });
 assert.match(pull.content[0].text, /"status": "empty"/);
@@ -55,6 +55,7 @@ const sessionFile = path.join(sessions, `${process.pid}.json`);
 for (let i = 0; i < 50 && !fs.existsSync(sessionFile); i++) await sleep(100);
 assert.ok(fs.existsSync(sessionFile), "session file written");
 const { endpoint, token } = JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+const TOKEN_HINT = token;
 assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+$/);
 
 const unauth = await fetch(`${endpoint}/state?url=x`);
@@ -96,6 +97,36 @@ const pulled = await client.callTool({ name: "annotate_pull", arguments: {} });
 assert.match(pulled.content[0].text, /From a page in session "other"/, "relayed batch says where it came from");
 assert.equal((await fetch(`${endpoint}/relay`, { method: "POST", headers: H, body: JSON.stringify({ from: "peer0001", batch: 999, event: { type: "done" } }) })).status, 404, "relay for an unknown batch rejected");
 console.log("✓ registry is private, sessions list, target, listen, deliver, relay guard");
+
+// Phone gateway: off without ANNOTATE_REMOTE_URL; tested on a second server that has one.
+await assert.rejects(client.callTool({ name: "annotate_phone", arguments: {} }), /ANNOTATE_REMOTE_URL/, "phone needs a remote url");
+{
+  const port = 47000 + Math.floor(Math.random() * 900);
+  // Through a shell that stays around, so this server has its own parent and session file.
+  const t2 = new StdioClientTransport({ command: "/bin/sh", args: ["-c", `"${process.execPath}" "${path.join(root, "server/index.mjs")}"; :`], env: { ...process.env, ANNOTATE_REMOTE_URL: `http://127.0.0.1:${port}`, ANNOTATE_REMOTE_PORT: String(port) }, stderr: "pipe" });
+  const c2 = new Client({ name: "smoke2", version: "0.0.0" }, { capabilities: {} });
+  await c2.connect(t2);
+  const pair = JSON.parse((await c2.callTool({ name: "annotate_phone", arguments: {} })).content[0].text);
+  assert.match(pair.code, /^\d{6}$/, "six-digit code");
+  const base = `http://127.0.0.1:${port}`;
+  const post = (p, b, h = {}) => fetch(base + p, { method: "POST", headers: { "Content-Type": "application/json", ...h }, body: JSON.stringify(b) });
+  assert.equal((await fetch(`${base}/r/`)).status, 200, "pairing page");
+  const wrong = pair.code === "000000" ? "000001" : "000000";
+  assert.equal((await post("/r/pair", { code: wrong })).status, 403, "wrong code rejected");
+  const ok = await (await post("/r/pair", { code: pair.code })).json();
+  assert.ok(ok.ok && /^javascript:/.test(ok.bookmarklet), "pairs and returns a bookmarklet");
+  assert.equal((await post("/r/pair", { code: pair.code })).status, 403, "code is single-use");
+  const dev = ok.bookmarklet.match(/t:"([0-9a-f]+)"/)[1];
+  const js = await (await fetch(`${base}/r/overlay.js`)).text();
+  assert.ok(!js.includes(dev) && !js.includes(TOKEN_HINT), "overlay script carries no token");
+  assert.equal((await fetch(`${base}/r/api/state?url=x`)).status, 403, "api needs the device token");
+  assert.equal((await fetch(`${base}/r/api/state?url=x`, { headers: { "X-Annot-Remote": dev } })).status, 200, "device token works");
+  assert.equal((await post("/r/api/deliver", { from: "x", batch: { content: "x" } }, { "X-Annot-Remote": dev })).status, 404, "peer routes closed to devices");
+  await c2.callTool({ name: "annotate_phone", arguments: { action: "revoke" } });
+  await assert.rejects(fetch(`${base}/r/api/state?url=x`, { headers: { "X-Annot-Remote": dev } }), "revoke closes the gateway");
+  await c2.close();
+}
+console.log("✓ phone gateway: pairing page, one-time code, device token, peer routes closed, revoke");
 
 // The hook finds the session by parent pid and posts a status line: watch it arrive on the SSE stream.
 const events = await fetch(`${endpoint}/events?t=${token}`);
