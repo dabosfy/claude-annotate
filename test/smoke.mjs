@@ -124,18 +124,21 @@ await assert.rejects(client.callTool({ name: "annotate_phone", arguments: {} }),
   assert.equal((await fetch(`${base}/r/`)).status, 200, "pairing page");
   const wrong = pair.code === "000000" ? "000001" : "000000";
   assert.equal((await post("/r/pair", { code: wrong })).status, 403, "wrong code rejected");
-  const okRes = await post("/r/pair", { code: pair.code });
+  for (let i = 0; i < 4; i++) await post("/r/pair", { code: wrong });
+  assert.equal((await post("/r/pair", { code: pair.code })).status, 429, "five wrong codes lock that client out");
+  const pair2 = JSON.parse((await c2.callTool({ name: "annotate_phone", arguments: {} })).content[0].text);
+  const okRes = await post("/r/pair", { code: pair2.code }, { "X-Forwarded-For": "100.64.0.9" });
   const ok = await okRes.json();
   assert.ok(ok.ok && /^javascript:/.test(ok.bookmarklet), "pairs and returns a bookmarklet");
   assert.ok(!/[0-9a-f]{40}/.test(ok.bookmarklet), "the bookmarklet carries no token");
-  assert.equal((await post("/r/pair", { code: pair.code })).status, 403, "code is single-use");
+  assert.equal((await post("/r/pair", { code: pair2.code }, { "X-Forwarded-For": "100.64.0.9" })).status, 403, "code is single-use");
   const cookie = okRes.headers.get("set-cookie") || "";
   assert.match(cookie, /HttpOnly/i, "device cookie is HttpOnly");
   assert.match(cookie, /SameSite=Strict/i, "device cookie is SameSite=Strict");
   const C = cookie.split(";")[0];
   const draw = await (await fetch(`${base}/r/draw.js`)).text();
   assert.ok(!draw.includes(C.split("=")[1]) && !draw.includes(TOKEN_HINT), "drawing page carries no token");
-  assert.equal((await fetch(`${base}/r/pair`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{" })).status, 400, "bad json is a 400");
+  assert.equal((await fetch(`${base}/r/pair`, { method: "POST", headers: { "Content-Type": "application/json", "X-Forwarded-For": "100.64.0.10" }, body: "{" })).status, 400, "bad json is a 400");
   const RH = { Cookie: C, "X-Annot-Remote": "1" };
   assert.equal((await fetch(`${base}/r/api/state?url=x`)).status, 403, "api needs the device");
   assert.equal((await fetch(`${base}/r/api/state?url=x`, { headers: { Cookie: C } })).status, 403, "cookie alone is not enough (CSRF header)");
@@ -146,6 +149,9 @@ await assert.rejects(client.callTool({ name: "annotate_phone", arguments: {} }),
   assert.equal((await post("/r/api/deliver", { from: "x", batch: { content: "x" } }, RH)).status, 404, "peer routes closed to devices");
   assert.equal((await fetch(`${base}/r/api/shot?u=${encodeURIComponent("http://127.0.0.1:1/")}&w=400&h=800`, { headers: RH })).status, 502, "phone renders refuse this machine");
   assert.equal((await fetch(`${base}/r/api/shot?u=${encodeURIComponent("file:///etc/passwd")}`, { headers: RH })).status, 400, "phone renders http(s) only");
+  for (const h of ["[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "[::127.0.0.1]", "[::ffff:a9fe:a9fe]", "[64:ff9b::7f00:1]", "100.100.1.1", "0.0.0.0"]) {
+    assert.equal((await fetch(`${base}/r/api/shot?u=${encodeURIComponent(`http://${h}:1/`)}&w=400&h=800`, { headers: RH })).status, 502, `phone renders refuse ${h}`);
+  }
   await c2.callTool({ name: "annotate_phone", arguments: { action: "revoke" } });
   await assert.rejects(fetch(`${base}/r/api/state?url=x`, { headers: RH }), "revoke closes the gateway");
   await c2.close();
