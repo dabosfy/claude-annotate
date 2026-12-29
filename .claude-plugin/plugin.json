@@ -1,13 +1,13 @@
 {
   "name": "annotate",
-  "displayName": "Claude Annotate",
-  "version": "0.3.3",
-  "description": "Draw and leave notes on a live localhost page, then send it all into this Claude Code session. Progress comes back onto the page. Local only, no cloud.",
+  "displayName": "Claude Annotate (Dabosfy fork)",
+  "version": "0.4.0",
+  "description": "Draw and leave notes on any web page, from the desktop or a phone in your tailnet, then send it into the Claude Code session you pick. Progress comes back onto the page. Copy puts the marked-up page on the clipboard. Fork of FinalAngel/claude-annotate (MIT).",
   "author": {
-    "name": "Angelo Dini"
+    "name": "Angelo Dini (original), Dabosfy (fork)"
   },
-  "homepage": "https://github.com/FinalAngel/claude-annotate",
-  "repository": "https://github.com/FinalAngel/claude-annotate",
+  "homepage": "https://github.com/dabosfy/claude-annotate",
+  "repository": "https://github.com/dabosfy/claude-annotate",
   "license": "MIT",
   "keywords": [
     "annotation",
@@ -15,12 +15,17 @@
     "design-review",
     "screenshot",
     "channel",
-    "playwright"
+    "playwright",
+    "mobile",
+    "touch",
+    "multi-session"
   ],
   "mcpServers": {
     "annotate": {
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/server/index.mjs"]
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/server/index.mjs"
+      ]
     }
   }
 }

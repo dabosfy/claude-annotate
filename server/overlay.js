@@ -1172,7 +1172,7 @@ svg.ink g.draft { opacity: .9; }
       toast(`Sent ${r.notes} note${r.notes === 1 ? "" : "s"}${where} to ${r.to || "Claude"}. The pins update as Claude works.`, "ok");
       // The server cannot tell whether the channel is on. If nothing comes back, say what to do.
       clearTimeout(quietTimer);
-      quietTimer = setTimeout(() => { if (phase === "sent") toast("Nothing from Claude yet? In the session, type /annotate pull."); }, 20000);
+      quietTimer = setTimeout(() => { if (phase === "sent") toast("Nothing from Claude yet? In the session, type /annotate:annotate pull."); }, 20000);
     } catch (e) {
       phase = "idle";
       renderToolbar();
