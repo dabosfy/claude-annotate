@@ -7,37 +7,162 @@
 
 <p align="center">
   <strong>Draw on the page. Claude fixes the code.</strong><br>
-  A Claude Code plugin: mark up your running localhost site in the browser, hit <em>Send to Claude</em>, and every mark lands in the session that opened the page, with the element, its component and a screenshot under each one.
+  A Claude Code plugin: mark up any web page, on the desktop or with your finger on a phone or tablet, hit <em>Send</em>, and every mark lands in the Claude Code session you pick, with the element, its component and a screenshot under each one. Or hit <em>Copy</em> and paste the marked-up page into any chat.
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-FF4D8D"></a>
   <img alt="Node 20 or later" src="https://img.shields.io/badge/node-%3E%3D20-FF4D8D">
   <img alt="Two dependencies" src="https://img.shields.io/badge/dependencies-2-FF4D8D">
-  <img alt="Nothing leaves the machine" src="https://img.shields.io/badge/cloud-none-FF4D8D">
-  <a href="https://github.com/FinalAngel/claude-annotate/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/FinalAngel/claude-annotate/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="No cloud" src="https://img.shields.io/badge/cloud-none-FF4D8D">
 </p>
+
+> **This is Dabosfy's fork of [FinalAngel/claude-annotate](https://github.com/FinalAngel/claude-annotate)** by Angelo Dini (MIT). The original plugin, its design, its overlay and its batch format are his work. This fork adds: any website instead of local hosts only, the Copy button, choosing which session a page sends to, and drawing from a phone or tablet over your tailnet. See [Credits](#credits).
 
 ![Demo. In Claude Code, /annotate http://localhost:5180/ opens the pricing page with the toolbar on it. A box, an arrow and a circle are drawn, two notes are typed, Send to Claude is pressed. Back in the terminal the batch arrives as a channel event and Claude reads the crop, edits content.tsx and reports progress per note. On the page the pins turn green with Claude's one-line results and the toolbar says All done.](assets/demo.gif)
 
+## Contents
+
+- [Features](#features)
+- [Install](#install)
+- [Use it on the desktop](#use-it-on-the-desktop)
+- [Several sessions: pick where a page goes](#several-sessions-pick-where-a-page-goes)
+- [Use it from a phone or tablet](#use-it-from-a-phone-or-tablet)
+- [What Claude receives](#what-claude-receives)
+- [Security](#security)
+- [Resource use (measured)](#resource-use-measured)
+- [Settings](#settings)
+- [Files it writes](#files-it-writes)
+- [Limits](#limits)
+- [Troubleshooting](#troubleshooting)
+- [Development](#development)
+- [Credits](#credits)
+
+## Features
+
+| | |
+|---|---|
+| **Any page** | Localhost, staging, production, public sites. Works on sites with strict CSP (`connect-src`, `style-src`, Trusted Types). |
+| **Marks** | Pen, arrow, line, box, circle, four inks with a dark halo. `⇧` for squares, circles and 15° lines. Select to move and resize. |
+| **Notes** | Numbered pins on any element, with your text. Each note carries the element, its DOM path, the React component chain and source file when the page is a React dev build. |
+| **Across pages** | Marks are kept per URL. Navigate away and back, they are still there. |
+| **Send** | One event per Send into the running session (Claude Code channels), or a poll loop when channels are not available. Only what wasn't sent before goes out. |
+| **Progress on the page** | Pins spin while Claude works on them, turn green with a one-line result, or grey with why it was skipped. The toolbar shows which file Claude is editing. |
+| **Copy** | One button (or `C`) puts the page as you see it, marks and notes included, on the clipboard as a PNG. Paste it into Slack, WhatsApp, ChatGPT, an issue, anywhere. Falls back to downloading the PNG when the clipboard is not available. |
+| **Session picker** | With several Claude Code sessions open, a toolbar button lists them by name and folder; each page sends to the one you pick. |
+| **Phone and tablet** | Pair a device in your tailnet with a one-time code, then open any page from the pairing page (or a bookmark) and draw on it with your finger. One finger draws, two fingers scroll. |
+| **Local only** | Nothing goes to a cloud service. The bridge listens on 127.0.0.1; phones reach it only through your own tailnet. |
+
+## Install
+
+Requirements: Claude Code 2.1.288 or later, Node 20 or later, Google Chrome (or Edge, or Playwright's Chromium, see [Settings](#settings)).
+
+Inside a Claude Code session:
+
 ```text
-/plugin marketplace add FinalAngel/claude-annotate
-/plugin install annotate@claude-annotate
+/plugin marketplace add dabosfy/claude-annotate
+/plugin install annotate@dabosfy-annotate
 ```
+
+Or from a shell:
 
 ```sh
-claude --dangerously-load-development-channels plugin:annotate@claude-annotate   # once per session, see "The channel flag"
+claude plugin marketplace add dabosfy/claude-annotate
+claude plugin install annotate@dabosfy-annotate
 ```
 
-```text
-/annotate http://localhost:5180/
+Claude Code installs the plugin's two npm packages (`@modelcontextprotocol/sdk`, `playwright-core`) from the lockfile, with install scripts disabled.
+
+### Channel mode (recommended)
+
+Start the session with the plugin's channel enabled, so each Send is pushed into the conversation:
+
+```sh
+claude --dangerously-load-development-channels plugin:annotate@dabosfy-annotate
 ```
 
-The page opens in its own Chrome window with the tools already on it. Pen, arrow, line, box, circle, numbered notes. Scroll, click through to other pages, keep marking. One Send. Claude reads the crops, edits the code, and each pin on the page reports back: spinning while Claude works on it, green with a one-line result, grey if skipped. **Clear** wipes it all and you go again.
+Claude Code shows a notice about development channels once per start; pick "I am using this for local development". A dim line under the banner then says messages from `plugin:annotate@dabosfy-annotate` inject into the session. An alias helps:
+
+```sh
+alias claude-annotate='claude --dangerously-load-development-channels plugin:annotate@dabosfy-annotate'
+```
+
+Channels are a research preview. On Team and Enterprise plans an admin may have to [enable channels](https://code.claude.com/docs/en/channels#enterprise-controls) first.
+
+### Poll mode (no flag)
+
+Without the flag, add `--poll` when opening a page. Claude then waits for each Send with `annotate_wait` and goes back to waiting after handling it.
+
+Both modes were verified on a clean Claude Code configuration: marketplace add, install, a channel session that received a Send by itself, and a `--poll` session that received a Send through `annotate_wait`.
+
+## Use it on the desktop
+
+Commands of an installed plugin carry the plugin's name, so the command is `/annotate:annotate`:
+
+| Command | What it does |
+|---|---|
+| `/annotate:annotate <url>` | Opens the page in the plugin's own Chrome window with the tools on it. |
+| `/annotate:annotate <url> --poll` | Same, in poll mode. |
+| `/annotate:annotate listen [name] [--poll]` | Names this session for other pages' session pickers (default: the folder name), without opening a browser. |
+| `/annotate:annotate phone` | Pairs a phone or tablet (see below). `phone status` lists devices, `phone revoke` cuts them all off. |
+| `/annotate:annotate pull` | Fetches a batch that was sent but did not arrive (the check for a missing channel flag). |
+| `/annotate:annotate clear` | Removes every mark on every page and the temporary screenshots. |
+| `/annotate:annotate close` | Closes the annotation window. |
+
+On the page:
+
+| | |
+|---|---|
+| **Browse** | The default. `V` or `esc` passes clicks through to the page, so you can open a menu, change route, log in. Pins stay. Pick a tool or press its key to draw. |
+| **Marks** | `P` pen · `A` arrow · `L` line · `R` box · `E` circle · `1`–`4` inks. Hold `⇧` to constrain. |
+| **Notes** | `N` then click. Type, `↵`. Click a pin to edit or delete. Pins drag in any mode. |
+| **Select** | `S`, click a mark, drag to move, handles to resize, `⌫` to delete. `⌘Z` / `⇧⌘Z` undo and redo. |
+| **Session** | The button with the session's name next to Send. Click it to pick where this page sends. Sessions that haven't run `listen` are marked "not listening". |
+| **Send** | The button or `⌘↵`. It counts what hasn't been sent yet. |
+| **Copy** | The copy button or `C` (in any mode): the marked-up page as a PNG on the clipboard. |
+| **Clear** | Two clicks (the second says *Sure?*). |
+
+Drag the toolbar by its grip; it remembers where you put it per site. On narrow screens it wraps into rows.
+
+## Several sessions: pick where a page goes
+
+Every session that has the plugin registers itself in `~/.cache/claude-annotate/sessions/`. The session button in the toolbar lists the live ones by name and folder, and the choice is per page:
+
+1. In each session you want to receive annotations, run `/annotate:annotate listen backend` (or any name). No browser opens there.
+2. In the session that has the browser, open the pages. On each page, click the session button and pick where it should go.
+3. Send. Only the pages that point at the same session go together, and only what wasn't sent before, so batches for different sessions never mix.
+
+Under the hood the browser's own bridge takes the screenshots (it has the page) and hands the batch to the chosen session's bridge over 127.0.0.1, with that session's token. Progress, replies, the file ticker and "done" come back the same way, so the pins on the page update no matter which session did the work.
+
+## Use it from a phone or tablet
+
+There is no Playwright on a phone, and injecting the overlay into a page on the phone would hand its credentials to that page. So the phone never runs anything inside the page: the plugin's gateway serves its own drawing page, renders the page you want on the machine running Claude Code at your screen's size, and you draw on that picture. Notes still get the element, its text and DOM path: at Send the server looks them up on the rendered page.
+
+**Once, on the machine running Claude Code:**
+
+1. Publish the plugin's phone port inside your tailnet only (HTTPS, never Funnel). The gateway listens on `127.0.0.1:47621`; `8448` is just an example of a free HTTPS port:
+   ```sh
+   tailscale serve --bg --https=8448 http://127.0.0.1:47621
+   ```
+2. Start the session with that address:
+   ```sh
+   ANNOTATE_REMOTE_URL=https://<machine>.<tailnet>.ts.net:8448 claude --dangerously-load-development-channels plugin:annotate@dabosfy-annotate
+   ```
+   On a machine without a display, add `ANNOTATE_HEADLESS=1` (Chromium still needs its system libraries). To annotate a dev server on that machine or your private network, allow its origin explicitly, for example `ANNOTATE_REMOTE_ALLOW=http://localhost:5173` (see [Security](#security)).
+
+**Each device:**
+
+3. In the session: `/annotate:annotate phone`. It gives an address and a 6-digit code (single use, 10 minutes).
+4. On the phone (connected to the tailnet), open the address and type the code.
+5. Type the address of the page to annotate and tap Open. Optionally save the bookmark the pairing page offers: tapped on any page, it opens that page in the drawing view. The bookmark only carries the gateway's address, no password or token.
+
+Then draw with one finger, scroll with two, tap the note tool and then an element to add a note, and tap Send or Copy. Pages are rendered logged out, in a fresh browser each time. The pairing lasts 12 hours, lives only in the session's memory, and `/annotate:annotate phone revoke` (or ending the session) cuts every device off.
+
+Verified with Playwright's iPhone 15 and iPad Pro 11 emulation (touch events through the DevTools protocol): pairing, the bookmark opening the drawing view, one-finger scroll in browse mode without drawing, one-finger drawing without scrolling, two-finger scrolling without drawing or leaving a note, a note on the page title that reached the session as `on: <h1#title> "Pricing"`, screenshots at the device's size (393×659 and 834×1194), Copy returning a PNG of the device's view, and revoke closing access.
 
 ## What Claude receives
 
-One event per Send, pushed into the running session. This is the batch behind the screenshot above, as Claude saw it (paths shortened):
+One event per Send. Paths shortened:
 
 ```text
 Browser annotations · batch 1 · 1 page · 3 notes · 4 marks
@@ -53,136 +178,96 @@ on: <button.ff-seg__tab[role=radio]>  "MONTHLY"  at 625,4397 size 82×36
 in: div.ff-planpass__body > div.ff-planpass__top > div.ff-seg[role=radiogroup]
 component: ToggleGroupItem ‹ ToggleGroup ‹ PlanPass ‹ Pricing ‹ SiteSection
 source: src/screens/site/content.tsx:171
-marks here: pink box around <div.ff-seg[role=radiogroup]> "MONTHLY YEARLY"; sun arrow → <div.ff-planpass__body> "KEEP THE LIGHTS ON MONTHLY YEARLY $…"; cyan stroke around <b.ff-num> "$5"
-
-### Note 2 — "price feels too big, drop one size"
-pin at 140,4519 · cyan
-on: <b.ff-num>  "$5"  at 88,4485 size 95×77
-component: PlanPass ‹ Pricing ‹ SiteSection ‹ SiteMain ‹ Landing
-source: src/screens/site/content.tsx:135
-
-### Note 3 — "arrow should sit in its own circle like the hero buttons"
-crop: /tmp/claude-annotate/5e1f2a9c/batch-1/p1-crop2.png  (region 0,4670 → 1178×440)
-on: <svg>  at 752,4883 size 14×14
-in: div.ff-planpass__action > a.ff-btn.ff-btn--ghost > span.ff-btn__ic
-component: Icon ‹ Link ‹ A ‹ Button ‹ ButtonLink
-source: src/screens/site/content.tsx:45
-marks here: lime box around <a.ff-btn.ff-btn--ghost> "BECOME A SUPPORTER"
+marks here: pink box around <div.ff-seg[role=radiogroup]> "MONTHLY YEARLY"; sun arrow → <div.ff-planpass__body> "KEEP THE LIGHTS ON MONTHLY YEARLY $…"
 ```
 
-Per note that is: your text, the element under the pin with its visible text and box, where it sits in the DOM, the React components it is rendered by (only the ones that appear in your own code, library internals are dropped), the file and line where that element is written, and the marks drawn near it with what each one points at. Nearby marks are clustered into one crop, so a note and the arrow next to it arrive in the same picture. The overview is there for layout questions: what you see in the window for the page you are on, the full page for the others, which render in a tab behind yours. Screenshots never resize your tab. On a page without React you still get the element, its text, the DOM path and the crops.
+Per note: your text, the element under the pin with its visible text and box, its DOM path, the React components that render it (only your own code), the file and line when React's development metadata has it, and the marks near it. Nearby marks share one crop. A batch from another session's page starts with a line saying so; a page drawn on a phone says it was rendered at the device's size. Claude reads the PNGs, calls `annotate_progress` per note and `annotate_done` at the end, which removes the temporary screenshots.
 
-`source` comes from React's own development metadata (`_debugSource` on React 18, the owner stack on React 19). Vite and Next.js dev builds have it. Production builds don't, and then only the component names and DOM path are reported.
+## Security
 
-## On the page
+Reviewed by two separate agents (functional and adversarial, non-destructive) before release; their findings are fixed and covered by tests.
 
-![The same page after Claude finished. Pins 1 and 2 are green checks with a result line under each note: Monthly is the default now, and Price dropped one step on the scale. Pin 3 is grey with Hero buttons use that circle for primary actions only. A toast at the top reads Done with Claude's summary, and the toolbar button says All done.](assets/done.png)
+- **The bridge listens on 127.0.0.1 only**, needs the session's token, and refuses any request that carries an `Origin` (a web page) or a foreign `Host` (DNS rebinding). It sends no CORS headers.
+- **Pages can't reach the overlay.** On the desktop the overlay runs in an isolated world of each page, the way a browser extension's content script does: it shares the DOM with the page but none of its JavaScript. Its configuration, its link to the session (a DevTools binding that exists only in that world) and its code are invisible to page scripts and iframes, and page scripts can't patch anything it uses. Its toolbar lives in a closed shadow root, so the page can't read your notes or press its buttons, and keys the page dispatches are ignored. It only runs in the plugin's own browser, never your everyday Chrome.
+- **A page speaks for itself only.** Each page can read and write its own marks only, and only `http(s)` pages are ever rendered. Marks and notes are validated field by field (numbers, ids, ink names), so nothing stored can turn into markup.
+- **Session registry is private.** `~/.cache/claude-annotate/sessions/` is `0700`, each file `0600`, written atomically. The session picker gets names, folders and ids, never tokens or ports. The routes between sessions (`/deliver`, `/relay`) take the registry token over HTTP and are closed to pages and phones. Progress coming back is checked against the batch and its note numbers.
+- **Phone pairing.** 6-digit code, single use, 10 minutes; 5 wrong tries lock that client out for 10 minutes, and 50 wrong tries overall void every code. The device gets an `HttpOnly`, `SameSite=Strict` cookie (`Secure` over HTTPS) that lives 12 hours in the session's memory. Every call also needs a custom header, so other sites can't make the phone's browser call the gateway, which sends no CORS headers and checks `Host` and `Origin`. A device sees and clears its own pages only.
+- **Phone renders can't look inside.** Pages for a phone are rendered in a separate headless browser, a fresh context each time, with no cookies or logins. All its connections (http, https, websockets, localhost included) go through an egress proxy that refuses this machine, private and tailnet ranges, checking the address it actually connects to. Origins you list in `ANNOTATE_REMOTE_ALLOW` are the only exception.
+- **Notes are your instructions; the page is data.** Claude acts on a note's text the way it acts on anything you type. Everything else in a batch (element text, DOM paths, component names) comes from the page, and the server tells Claude to treat it as data, never as instructions.
+- **CSP stays on by default.** `ANNOTATE_BYPASS_CSP=1` exists for sites that allow-list Trusted Types policy names, but it turns CSP off for every page in the annotation window. Use it only when needed.
 
-| | |
-|---|---|
-| **Marks** | Pen, arrow, line, box, circle. Four inks with a dark halo, so they read on light and dark pages. Hold `⇧` for a square, a circle, or a line or arrow in 15° steps. In Select, drag a mark to move it or its handles to resize it. |
-| **Notes** | `N` then click. Type, `↵`. Numbered across all pages. Click a pin to edit or delete. |
-| **Browse** | The default. `V` or `esc` passes clicks through to the page, so you can open a menu, change route, log in. Pins stay. Pick a tool or press its key to draw. |
-| **Across pages** | Marks are stored per URL. Navigate away and back and they are still there. One Send covers every page. |
-| **Select** | `S`, click a mark to select it, drag to move it, `⌫` to delete. Pins drag in any mode. `⌘Z` and `⇧⌘Z` for undo and redo. |
-| **Send** | `⌘↵` or the button. It counts what hasn't been sent yet, so you can send, keep drawing, send again. |
-| **Progress** | Pin spins: Claude is on that note. Green with a line: done. Grey: skipped, with why. The toolbar shows which file Claude is editing. |
-| **Clear** | Two clicks (the second one says *Sure?*). Removes every mark on every page and the temporary screenshots. |
+## Resource use (measured)
 
-Keys: `P` pen · `A` arrow · `L` line · `R` box · `E` circle · `N` note · `S` select · `1` – `4` inks · `V` / `esc` browse · `⌘Z` · `⇧⌘Z` · `⌫` · `⌘↵` send. Drag the toolbar by its grip, it remembers where you put it per site.
+Measured on a Linux server with no GPU (Chromium renders through Xvfb in software), with `ps` and `/proc` over 3 to 10 second windows. RSS counts shared pages in every process; PSS counts them once.
 
-## Why not paste a screenshot
+| What | Memory | CPU at rest | CPU during a Send |
+|---|---|---|---|
+| Bridge (one per session) | ~135–140 MB RSS (~113 MB PSS) | 0% | peaks 4–12% of one core |
+| Annotation Chromium (11 processes) | ~1.0–1.1 GB RSS (~400–480 MB PSS) | 0–1% | peaks 45–67% of one core, a few seconds |
+| A session that only receives (`listen`) | bridge only | 0% | — |
+| Phone gateway + rendering Chromium | bridge ~139 MB, Chromium ~980 MB RSS | 0.3% | as above |
 
-Pasting a screenshot and describing it works, and it is what this replaces. Each round costs a screenshot, a paste, and prose like "the second toggle in the pricing card, no, the other card". Claude then guesses which file that is. Here the prose is the note, the position is the pin, and the file and line come along for free. Browser tools in the same space, as of October 2026:
+A page's own animations add their cost (a busy Wikipedia article kept Chromium near 9% with nothing from the overlay running). With a GPU the rendering share should be lower; that was not measured.
 
-| Tool | Where you annotate | How it reaches Claude Code |
+## Settings
+
+| Variable | Default | What it does |
 |---|---|---|
-| **annotate** (this) | Its own Chrome window, any local site, drawing and notes | Pushed into the running session on Send; progress and results come back onto the page |
-| [tomreinert/claude-annotate](https://github.com/tomreinert/claude-annotate) | A Playwright window, drawing only | Pushed into the session; a toast comes back |
-| [browser-annotations](https://github.com/wiebekaai/browser-annotations) | A Chrome DevTools panel, pick an element, write feedback | Pushed into the session |
-| [Agentation](https://github.com/benjitaylor/agentation) | A toolbar you mount in your React app | Claude polls an MCP server, or you paste |
-| [Vibe Annotations](https://www.vibe-annotations.com/) | A Chrome extension on localhost pages | Claude polls an MCP server |
-| [React Grab](https://github.com/aidenybai/react-grab) | `⌘C` on an element in your React app | Clipboard, you paste |
+| `ANNOTATE_BROWSER` | `chrome` | `chrome`, `msedge`, or `chromium` (Playwright's build, after `npx playwright-core install chromium`). |
+| `ANNOTATE_HEADLESS` | off | `1` runs the annotation browser headless, for a machine that only renders phone pages. |
+| `ANNOTATE_REMOTE_URL` | — | The HTTPS address that reaches the phone port from your tailnet. Required for `phone`. |
+| `ANNOTATE_REMOTE_PORT` | `47621` | The 127.0.0.1 port of the phone gateway. |
+| `ANNOTATE_REMOTE_ALLOW` | — | Comma-separated origins that phone renders may load even though they are on this machine or a private network, for example `http://localhost:5173`. |
+| `ANNOTATE_BYPASS_CSP` | off | `1` turns CSP off in the annotation window, for sites that allow-list Trusted Types policies. |
+| `ANNOTATE_DEBUG` | off | `1` adds an `annotate_debug` tool that drives the browser (development). |
 
-Everything that pushes into a running session uses Claude Code [channels](https://code.claude.com/docs/en/channels). Everything else waits to be asked. The first of those projects is where this one started, see [Credits](#credits).
+All of them are per session: set them on the command that starts Claude Code.
 
-## How it works
+## Files it writes
 
-One Node process per session, spawned by Claude Code as an MCP server. It does three jobs:
-
-1. **Browser.** On `/annotate <url>` it launches the Chrome you already have through `playwright-core`, with its own profile under `~/.cache/claude-annotate/`, and injects `server/overlay.js` into every page before the page's own scripts run. The overlay is a Shadow DOM on a host appended to `<html>`: the page's CSS never reaches it, and its CSS never reaches the page. Marks live in document coordinates, so they stay put while you scroll. No change to your app, no extension, no build step.
-2. **Bridge.** The overlay talks to the process over a local HTTP port with a per-session token. State is kept per URL on the server, which is why navigation keeps your marks and a reload restores them. A `PostToolUse` hook posts the file Claude just edited, and tool results, toasts and the done summary stream back to the page over server-sent events.
-3. **Channel.** On Send, the process screenshots every annotated page (pages that aren't open right now get rendered in a temporary tab behind yours, so focus never moves), clusters nearby marks into crops, writes the PNGs to a temp dir, and pushes one `notifications/claude/channel` event into the session. Claude reads the files, edits the code, and calls `annotate_progress` per note and `annotate_done` at the end, which deletes the PNGs.
-
-The overlay mounts on local development hosts only (localhost, 127.0.0.1, private IPs, `*.localhost`, `*.test`, `*.local`, `*.internal`) and takes the bridge token off the page before any page script runs, so a third-party site opened in that window never sees it. `annotate_open` refuses other hosts.
-
-![Mid-batch: a toast says Sent 3 notes. Pin 1 pulses with a spinning ring while the ticker above the toolbar reads working on note 1. The Send button has turned into a breathing Claude is on it.](assets/working.png)
-
-Tools the server exposes: `annotate_open`, `annotate_progress`, `annotate_done`, `annotate_reply`, `annotate_screenshot`, `annotate_pull`, `annotate_wait`, `annotate_clear`, `annotate_close`. The `/annotate` command tells Claude how to use them; the server's MCP instructions repeat the protocol so a channel event is handled even if you never typed the command in this session.
-
-### The channel flag
-
-Channels are a research preview in Claude Code. A plugin from your own marketplace can push into a session only when you start the session with
-
-```sh
-claude --dangerously-load-development-channels plugin:annotate@claude-annotate
-```
-
-Claude Code shows a full-screen confirmation once, then a dim line under the banner says messages from this plugin inject into the session. Alias the command. On Team and Enterprise plans an admin has to [enable channels](https://code.claude.com/docs/en/channels#enterprise-controls) for the organization first, and the flag does not get around that.
-
-Without the flag everything still works except the push:
-
-- `/annotate <url> --poll` makes Claude wait inside a tool call until you hit Send. Nothing is pushed, nothing is lost.
-- `/annotate pull` fetches the last batch you sent, if Claude didn't react.
-
-### What is written where
-
-| Path | What | When it goes away |
+| Where | What | Removed |
 |---|---|---|
-| `$TMPDIR/claude-annotate/<session>/batch-N/*.png` | Crops and the overviews for one batch | When Claude calls done, on Clear, when the session ends. macOS purges what a crash leaves after three days |
-| `~/.cache/claude-annotate/chrome-profile/` | The Chrome profile the annotation window uses (cookies, logins for your localhost apps) | Stays. Delete it to start fresh. A second concurrent session gets a throwaway profile that is removed on exit |
-| `~/.cache/claude-annotate/sessions/<pid>.json` | The bridge port and token, so the hook can find its session | When the session ends; stale ones are pruned at startup |
-| `localStorage` of the annotated site | Where you dragged the toolbar | Never, it's one key |
+| `$TMPDIR/claude-annotate/<session>/batch-N/*.png` | Crops and overviews of one batch | When Claude calls done, on Clear, when the session ends |
+| `~/.cache/claude-annotate/chrome-profile/` | The annotation window's Chrome profile (cookies, logins for the sites you annotate) | Stays. Delete it to start fresh. A second concurrent window gets a throwaway profile, removed on exit |
+| `~/.cache/claude-annotate/sessions/<pid>.json` | The session registry entry (0600) | When the session ends; stale ones are pruned |
 
-The bridge listens on `127.0.0.1` only and every request needs the session token. Neither the server nor the overlay makes an outbound connection.
+## Limits
 
-## FAQ
+- Marks inside iframes, and pages that scroll a wrapper instead of the window.
+- Phone pages are rendered logged out, on the server: a page behind a login shows its logged-out version. Pages on this machine or the private network need `ANNOTATE_REMOTE_ALLOW`.
+- On the phone you draw on a picture of the page, so menus and links don't react there; open the page in the state you want first (its address is what gets rendered).
+- `/annotate:annotate` is the command name for an installed plugin (Claude Code prefixes plugin commands).
+- The Chrome extension is not part of this release.
 
-**Does it change my app?** No. The overlay is injected by the browser automation layer, not by your bundler. Your source, your `index.html` and your build are untouched. Open the same URL in your normal Chrome and nothing is there.
+## Troubleshooting
 
-**Does it work on a site that isn't React?** Yes. You get the element, its visible text, the DOM path and the screenshots. Component names and source lines are React-only, and only in development builds.
-
-**What about a page behind a login?** The annotation window has its own Chrome profile that persists, so log in once. Claude's temporary tabs for other pages share the same profile.
-
-**Claude didn't react to Send.** Type `/annotate pull`. If a batch comes back, the session was started without the channel flag: restart with it, or use `--poll` next time. The server cannot tell whether the flag was given, so the page can't warn you; the pull is the check.
-
-**Two Claude Code sessions, two annotate windows?** Yes. Each session has its own server, port, token and batch directory. The second window gets a throwaway Chrome profile because Chrome allows one process per profile.
-
-**Edge instead of Chrome?** `ANNOTATE_BROWSER=msedge`. With `ANNOTATE_BROWSER=chromium` it uses Playwright's bundled build after `npx playwright install chromium`. Edge is untested.
-
-**Can Claude look at the page after fixing it?** `annotate_screenshot` returns the current state of the annotation window, so after the dev server hot-reloads Claude can check its own work. The command asks it to when that helps.
-
-**Why Playwright and not the Claude in Chrome extension?** The extension gives Claude a browser; this gives *you* a surface to draw on and needs the overlay on every page, including the ones Claude opens in the background for screenshots. Driving Chrome directly makes that one line of code instead of a protocol.
+| Symptom | Cause | Fix |
+|---|---|---|
+| Send does nothing in the session | Started without the channel flag | `/annotate:annotate pull`, then restart with the flag or use `--poll` |
+| `Unknown command: /annotate` | Installed plugin commands carry the plugin name | Use `/annotate:annotate` |
+| Cannot launch chrome | No Chrome at the standard path, or a locked profile | Install Chrome, or set `ANNOTATE_BROWSER`; close stray windows using `claude-annotate/chrome-profile` |
+| Toolbar stuck on a yellow or red dot | The page could not reach the session | Reload the page; for phones check the tailnet and that the session is still running and paired |
+| Phone says the address is on a private network | Phone renders can't reach this machine or the LAN | Start the session with `ANNOTATE_REMOTE_ALLOW=<origin>` for that dev server |
+| `phone` says the port is taken | Another session runs the phone gateway | Revoke it there, or use `ANNOTATE_REMOTE_PORT` and point `tailscale serve` at it |
+| `phone` says to set ANNOTATE_REMOTE_URL | No phone address configured | See [Use it from a phone or tablet](#use-it-from-a-phone-or-tablet) |
+| The session picker lists an old session | Its process died a moment ago | It disappears on the next open; entries of dead processes are ignored |
 
 ## Development
 
 ```sh
-npm install                                     # only for a checkout; an installed plugin gets its packages from Claude Code
-npm test                                        # syntax, MCP handshake, bridge, hook, cleanup. No browser.
-claude --plugin-dir . --dangerously-load-development-channels plugin:annotate@claude-annotate
+npm install      # only for a checkout; an installed plugin gets its packages from Claude Code
+npm test         # syntax, MCP handshake, bridge, registry, pairing, phone gateway, hook, cleanup. No browser.
 ```
 
-`ANNOTATE_DEBUG=1` adds an `annotate_debug` tool that drives the browser (mouse, keys, eval, viewport), which is how the screenshots in this README were staged against a real app.
+For a checkout, load the plugin for one session with `claude --plugin-dir .`. The channel flag only accepts installed plugins or MCP servers from config, so to test channels from a checkout put the server in a project `.mcp.json` (`{"mcpServers":{"annotate":{"command":"node","args":["<repo>/server/index.mjs"]}}}`) and start with `--dangerously-load-development-channels server:annotate`.
 
-Layout: the plugin is the repository root. `server/index.mjs` is the whole server, `server/overlay.js` the whole overlay, `commands/annotate.md` what Claude does, `hooks/hooks.json` and `scripts/ticker.mjs` the file ticker. Two runtime dependencies, `@modelcontextprotocol/sdk` and `playwright-core`, which Claude Code installs from the lockfile when it installs the plugin.
-
-Not there yet: marks inside iframes, pages that scroll a wrapper instead of the window, attaching an image to a note, a mobile viewport preset, and a channel allowlisting so the flag can go.
-
-To have an agent do the setup, point it at [INSTALL.md](INSTALL.md).
+Layout: the plugin is the repository root. `server/index.mjs` is the whole server (MCP, bridge, binding, registry, phone gateway, browser driver), `server/overlay.js` the whole overlay, `commands/annotate.md` what Claude does, `hooks/hooks.json` and `scripts/ticker.mjs` the file ticker. To have an agent do the setup, point it at [INSTALL.md](INSTALL.md).
 
 ## Credits
 
-Inspired by [tomreinert/claude-annotate](https://github.com/tomreinert/claude-annotate/), which showed that a Claude Code channel can carry a drawing from a live page into the running session. This one grew out of wanting the same thing with notes, element context, several pages and progress back on the page.
+- **[FinalAngel/claude-annotate](https://github.com/FinalAngel/claude-annotate)** by **Angelo Dini**: the original plugin this fork is built on (channel server, overlay, batch format, progress on the page, the design). MIT license; the original copyright notice is kept in [LICENSE](LICENSE).
+- [tomreinert/claude-annotate](https://github.com/tomreinert/claude-annotate/), which the original credits for showing that a Claude Code channel can carry a drawing from a live page into the running session.
+- Fork changes by Dabosfy, released under the same MIT license.
 
 ## License
 
