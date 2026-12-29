@@ -3,8 +3,10 @@
  * Injected into every page of the annotation browser before the page's own scripts run, in an
  * isolated world (the way a browser extension's content script runs): it shares the DOM with the
  * page but not its JavaScript, so page scripts can't see the config, the bridge or this code.
- * On a remote device it runs in the gateway's own drawing page instead. Everything lives in a
- * Shadow DOM on a host appended to <html>, so the page's CSS never touches it and ours
+ * Remote mode (/annotate remote): a bookmarklet loads it into the real page in the person's own
+ * browser, from the gateway. There it holds no credential: marks stay in this page until Send,
+ * which hands them to the gateway's own window (another origin) for the person to confirm.
+ * Everything lives in a Shadow DOM on a host appended to <html>, so the page's CSS never touches it and ours
  * never leaks out. Document coordinates everywhere, so marks stay put while scrolling.
  *
  * ponytail: marks assume the window is the scroller. A page that scrolls <body> or a wrapper
@@ -68,8 +70,7 @@
   const api = { ready: false };
   window.__claudeAnnotate = api;
 
-  // On a remote device the overlay lives on the gateway's drawing page; the page it annotates comes from the config.
-  const pageUrl = () => CFG.page || location.href;
+  const pageUrl = () => location.href;
   let shapes = []; // { id, type, color, ...geometry, ctx, batch }
   let notes = []; // { id, n, x, y, color, text, status, ctx, batch, result }
   let tool = "pen";
@@ -90,15 +91,35 @@
   // ---------------------------------------------------------------------------
   // Transport
   // ---------------------------------------------------------------------------
-  // Remote device: the gateway's drawing page, same origin as /r/api. The device's cookie
-  // (HttpOnly) authenticates; the header makes any cross-origin call need a preflight nobody answers.
+  // Remote mode: no link to the session from inside the page. State stays here, per URL, until
+  // Send hands it to the gateway's window (see remoteSend).
   const REMOTE = !!CFG.remote;
-  const view = () => ({ w: innerWidth, h: innerHeight, x: scrollX, y: scrollY });
-  const remoteReq = async (method, p, body, raw = false) => {
-    const r = await F(`/r/api${p}`, { method, credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Annot-Remote": "1" }, body: body ? JSON.stringify({ ...body, view: view() }) : undefined, cache: "no-store" });
-    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || r.statusText); }
-    return raw ? r : r.json();
-  };
+  const ORIGIN = REMOTE ? String(CFG.remote.origin || "") : "";
+  const local = { pages: new Map(), batches: new Set(), done: new Set() };
+  // The counts of the page in view: Send in remote mode sends this page only.
+  function localTotals() {
+    let n = 0, s = 0, pages = 0, unsent = 0, open = 0;
+    for (const [u, p] of local.pages) {
+      if (u !== pageUrl()) continue;
+      if (!p.notes.length && !p.shapes.length) continue;
+      pages++; n += p.notes.length; s += p.shapes.length;
+      unsent += p.notes.filter((x) => !x.batch).length + p.shapes.filter((x) => !x.batch).length;
+      open += p.notes.filter((x) => x.batch && (x.status === "pending" || x.status === "working")).length;
+    }
+    return { notes: n, shapes: s, pages, unsent, open, batches: local.batches.size };
+  }
+  const unsentOn = (u) => { const p = local.pages.get(u); return p ? p.notes.filter((x) => !x.batch).length + p.shapes.filter((x) => !x.batch).length : 0; };
+  async function localReq(method, p, body) {
+    if (method === "GET" && p.startsWith("/state")) {
+      const st = local.pages.get(new URLSearchParams(p.split("?")[1] || "").get("url")) || { shapes: [], notes: [] };
+      return { ok: true, shapes: st.shapes, notes: st.notes, totals: localTotals() };
+    }
+    if (method === "PUT" && p === "/state") { local.pages.set(body.url, { shapes: body.shapes, notes: body.notes }); return { ok: true, totals: localTotals() }; }
+    if (p === "/note/next") { let m = 0; for (const [, st] of local.pages) for (const k of st.notes) m = Math.max(m, k.n); return { ok: true, n: Math.max(m, ...notes.map((k) => k.n), 0) + 1 }; } // provisional: Send renumbers
+    if (p === "/clear") { local.pages.clear(); return { ok: true }; }
+    if (p.startsWith("/target")) return { ok: true, target: { id: null, name: "Claude", self: true } };
+    throw new Error("not available on this page");
+  }
   // Desktop: the binding takes a string; the server answers through CFG.deliver, a function only
   // this world has, matched by a call id the page never sees.
   const pending = Object.create(null);
@@ -111,7 +132,7 @@
   });
   const req = async (method, p, body) => {
     if (BRIDGE) return (await call(method, p, body)).body;
-    if (REMOTE) return remoteReq(method, p, body);
+    if (REMOTE) return localReq(method, p, body);
     throw new Error("no link to the session");
   };
   let saveTimer = null;
@@ -402,7 +423,7 @@ svg.ink g.draft { opacity: .9; }
     bindEvents();
     restoreBarPos();
     hydrate().finally(() => { api.ready = true; }); // the server screenshots temp pages once ready
-    connectSse();
+    if (REMOTE) { setLink("on"); window.addEventListener("message", onGatewayMessage); } else connectSse();
   }
 
   function el(tag, cls, html) {
@@ -891,6 +912,7 @@ svg.ink g.draft { opacity: .9; }
   function sendLabel() {
     const unsent = totals.unsent;
     if (phase === "sending") return { label: "Sending…", cls: "sending", disabled: true };
+    if (REMOTE && phase === "sent" && totals.open > 0 && unsent === 0 && !liveGateway()) return { label: "Show progress", cls: "", disabled: false };
     if (phase === "sent" && totals.open > 0 && unsent === 0) return { label: "Claude is on it", cls: "sent", disabled: true };
     if (phase === "done" && unsent === 0) return { label: "All done", cls: "done", disabled: true };
     if (unsent === 0 && totals.notes + totals.shapes === 0) return { label: "Send to Claude", cls: "", disabled: true };
@@ -920,7 +942,7 @@ svg.ink g.draft { opacity: .9; }
       <button class="tb" type="button" data-act="undo" aria-label="Undo" ${undo.length ? "" : "disabled"}>${svgIcon("undo")}<span class="kbd">Undo<b>⌘Z</b></span></button>
       <span class="sep"></span>
       <button class="tb" type="button" data-act="copy" aria-label="Copy image" ${!notes.length && !shapes.length ? "disabled" : ""}>${svgIcon("copy")}<span class="kbd">Copy image<b>C</b></span></button>
-      <button class="tb tgt${target.self ? "" : " away"}" type="button" data-act="target" aria-label="Send to which session" title="Sends to: ${esc(target.name)}">${svgIcon("term", 15)}<span class="tname">${esc(target.name)}</span></button>
+      ${REMOTE ? "" : `<button class="tb tgt${target.self ? "" : " away"}" type="button" data-act="target" aria-label="Send to which session" title="Sends to: ${esc(target.name)}">${svgIcon("term", 15)}<span class="tname">${esc(target.name)}</span></button>`}
       <button class="send ${s.cls}" type="button" data-act="send" ${s.disabled ? "disabled" : ""}><span class="live"></span><span class="label">${s.label}</span>${s.count || s.cls === "done" ? `<span class="cnt"><span class="num">${s.count || ""}</span>${svgIcon("check", 13)}</span>` : ""}</button>
       <button class="tb danger${clearArmed ? " armed" : ""}${phase === "done" && !clearArmed ? " glow" : ""}" type="button" data-act="clear" aria-label="Clear everything">${svgIcon("trash")}${clearArmed ? "<span>Sure?</span>" : `<span class="kbd">Clear all pages</span>`}</button>`;
     if (html !== lastBar) {
@@ -1055,17 +1077,17 @@ svg.ink g.draft { opacity: .9; }
 
     // SPA navigation: same document, new URL → reload state for the new URL. This world can't
     // wrap the page's history.pushState, so watch the URL (cheap) plus the events that do reach us.
-    if (!CFG.page) {
-      const fire = () => setTimeout(onUrlChange, 50);
-      window.addEventListener("popstate", fire);
-      window.addEventListener("hashchange", fire);
-      setInterval(onUrlChange, 400);
-    }
+    const fire = () => setTimeout(onUrlChange, 50);
+    window.addEventListener("popstate", fire);
+    window.addEventListener("hashchange", fire);
+    setInterval(onUrlChange, 400);
   }
   let currentUrl = pageUrl();
   function onUrlChange() {
     if (pageUrl() === currentUrl) return;
+    const left = currentUrl;
     currentUrl = pageUrl();
+    if (REMOTE && unsentOn(left)) { let where = left; try { where = new URL(left).pathname; } catch { /* keep it */ } toast(`Unsent marks wait on ${where}. Go back there to send them.`); }
     closePopover();
     selected = null;
     hydrate();
@@ -1193,6 +1215,7 @@ svg.ink g.draft { opacity: .9; }
   // Send / clear
   // ---------------------------------------------------------------------------
   async function send() {
+    if (REMOTE) return remoteSend();
     if (phase === "sending") return;
     if (!popover.classList.contains("hidden")) commitPopover();
     phase = "sending";
@@ -1238,7 +1261,15 @@ svg.ink g.draft { opacity: .9; }
     clearTimeout(saveTimer);
     const png = (async () => {
       try { await req("PUT", "/state", { url: pageUrl(), shapes, notes }); } catch { /* the overlay still has them */ }
-      if (REMOTE) return (await remoteReq("POST", "/copy", { url: pageUrl() }, true)).blob();
+      if (REMOTE) {
+        // What the person sees, drawn by this browser.
+        const d = docSize(), top = Math.round(scrollY), h = Math.min(innerHeight, d.h - top || innerHeight);
+        const c = await pageCanvas(Math.min(innerWidth, d.w), top, Math.max(1, h));
+        drawMarks(c.getContext("2d"), top, notes, shapes);
+        const b = await toPng(c);
+        if (!b) throw new Error("the page didn't allow a picture");
+        return b;
+      }
       if (BRIDGE) {
         const r = await call("POST", "/copy", { url: pageUrl() });
         const bin = atob(r.png), bytes = new Uint8Array(bin.length);
@@ -1268,6 +1299,205 @@ svg.ink g.draft { opacity: .9; }
       copying = false;
     }
   }
+  // ---------------------------------------------------------------------------
+  // Remote mode: Send through the gateway's window, pictures taken by this browser
+  // ---------------------------------------------------------------------------
+  // The window comes from the gateway (another origin): it holds the device's cookie, shows what
+  // will go out, and sends it only when the person confirms there. Messages go to that origin only,
+  // and only messages from that window and origin are read.
+  const gateways = new Set();
+  function fromGateway(w, types, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const done = (fn, v) => { window.removeEventListener("message", on); clearInterval(iv); clearTimeout(t); fn(v); };
+      const on = (e) => { if (e.source === w && e.origin === ORIGIN && e.data && types.includes(e.data.type)) done(resolve, e.data); };
+      const iv = setInterval(() => { if (w.closed) done(reject, new Error("the Annotate window was closed")); }, 500);
+      const t = setTimeout(() => done(reject, new Error("the Annotate window didn't answer")), timeoutMs);
+      window.addEventListener("message", on);
+    });
+  }
+  function onGatewayMessage(e) {
+    if (e.origin !== ORIGIN || !gateways.has(e.source)) return;
+    const d = e.data || {};
+    if (d.type !== "ca-event" || !d.event || typeof d.event !== "object") return;
+    const m = d.event;
+    if (m.type === "done" && m.batch != null) local.done.add(m.batch);
+    onEvent(m);
+  }
+  const plain = (x) => JSON.parse(JSON.stringify(x));
+  const liveGateway = () => [...gateways].some((w) => !w.closed);
+  // The Send window carries progress back. If it was closed, a new one picks up where things stand.
+  function remoteWatch() {
+    const open = [...local.batches].filter((b) => !local.done.has(b));
+    let w = null;
+    try { w = window.open(`${ORIGIN}/r/send?watch=1`, `ca-send-${uid()}`); } catch { w = null; }
+    if (!w) { toast("This browser blocked the Annotate window. Allow pop-ups for this site and tap again."); return; }
+    gateways.add(w);
+    renderToolbar();
+    fromGateway(w, ["ca-ready"], 10 * 60 * 1000).then(() => w.postMessage({ type: "ca-watch", batches: open }, ORIGIN)).catch(() => {});
+  }
+  setInterval(() => { if (REMOTE && phase === "sent") { for (const w of gateways) if (w.closed) gateways.delete(w); renderToolbar(); } }, 1000);
+  if (REMOTE) window.addEventListener("beforeunload", (e) => { if (unsentOn(pageUrl())) { e.preventDefault(); e.returnValue = ""; } }); // marks live only in this page until Send
+  function remoteSend() {
+    if (phase === "sending") return;
+    if (!popover.classList.contains("hidden")) commitPopover();
+    const ns = notes.filter((n) => !n.batch), ss = shapes.filter((s) => !s.batch);
+    if (!ns.length && !ss.length && phase === "sent" && !liveGateway()) { remoteWatch(); return; }
+    if (!ns.length && !ss.length) { toast("Draw something or drop a note first."); return; }
+    // Opened right away, inside the tap: browsers block windows opened later.
+    let w = null;
+    try { w = window.open(`${ORIGIN}/r/send`, `ca-send-${uid()}`); } catch { w = null; } // a fresh name: no other script can look the window up by it
+    if (!w) { toast("This browser blocked the Annotate window. Allow pop-ups for this site and tap Send again."); return; }
+    gateways.add(w);
+    phase = "sending";
+    renderToolbar();
+    runRemoteSend(w, ns, ss).catch((e) => {
+      phase = "idle"; renderToolbar();
+      try { w.postMessage({ type: "ca-error", error: String(e.message) }, ORIGIN); } catch { /* closed */ }
+      toast(`Not sent: ${e.message}.`);
+    });
+  }
+  async function runRemoteSend(w, ns, ss) {
+    await fromGateway(w, ["ca-ready"], 10 * 60 * 1000); // the window may ask for the pairing code first
+    w.postMessage({ type: "ca-hello", notes: ns.length }, ORIGIN);
+    const num = await fromGateway(w, ["ca-numbers", "ca-error"], 60 * 1000);
+    if (num.type === "ca-error") throw new Error(num.error || "the session said no");
+    // The session's note numbers, before the picture, so the pins in it match the batch.
+    ns.sort((a, b) => a.n - b.n).forEach((n, i) => { n.n = Number(num.first) + i; });
+    renderPins();
+    save();
+    const shot = await captureForSend(ns, ss);
+    w.postMessage({ type: "ca-batch", batch: { url: pageUrl(), viewport: { w: innerWidth, h: innerHeight }, doc: shot.doc, top: shot.top, notes: ns.map(plain), shapes: ss.map(plain), overview: shot.overview, crops: shot.crops } }, ORIGIN);
+    if (!shot.overview) toast("This page didn't allow a picture of it. The notes still name the elements.");
+    const r = await fromGateway(w, ["ca-sent", "ca-cancel"], 60 * 60 * 1000);
+    if (r.type === "ca-cancel") { phase = "idle"; renderToolbar(); toast("Not sent."); return; }
+    const sent = new Set(Array.isArray(r.ids) ? r.ids : []);
+    for (const n of notes) if (!n.batch && sent.has(n.id)) { n.batch = r.batch; n.status = "pending"; if (r.nums && Number.isInteger(r.nums[n.id])) n.n = r.nums[n.id]; }
+    for (const s of shapes) if (!s.batch && sent.has(s.id)) s.batch = r.batch;
+    local.batches.add(r.batch);
+    save();
+    totals = localTotals();
+    phase = local.done.has(r.batch) ? "done" : "sent";
+    renderPins(); renderToolbar(); wigglePins();
+    rim.classList.remove("flash"); void rim.offsetWidth; rim.classList.add("flash");
+    const what = [r.notes ? `${r.notes} note${r.notes === 1 ? "" : "s"}` : "", r.marks ? `${r.marks} mark${r.marks === 1 ? "" : "s"}` : ""].filter(Boolean).join(" and ") || "it";
+    toast(`Sent ${what} to ${r.to || "Claude"}.${r.listening === false ? " If nothing happens, type /annotate:annotate pull in that session." : " The pins update as Claude works."}`, "ok");
+  }
+
+  // The page as this browser draws it (modern-screenshot, loaded with this script), without our
+  // toolbar, with the marks painted on top. Pages that refuse it (CSP on images, a tainted canvas)
+  // get no picture; the batch says so.
+  const SHOT_MAX_H = 6000;
+  function pageBg() {
+    for (const e of [document.body, document.documentElement]) {
+      const c = e && getComputedStyle(e).backgroundColor;
+      if (c && c !== "transparent" && !/rgba\(0, 0, 0, 0\)/.test(c)) return c;
+    }
+    return "#ffffff";
+  }
+  async function pageCanvas(w, top, h) {
+    const ms = CFG.shot;
+    if (!ms || typeof ms.domToCanvas !== "function") throw new Error("no capture in this browser");
+    return ms.domToCanvas(document.documentElement, { width: w, height: h, scale: 1, backgroundColor: pageBg(), timeout: 15000, filter: (n) => n !== host, style: top ? { transform: `translateY(-${top}px)` } : null });
+  }
+  const toPng = (c) => new Promise((res) => { try { c.toBlob((b) => res(b && b.type === "image/png" ? b : null), "image/png"); } catch { res(null); } });
+  function roundRect(p, x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    p.moveTo(x + r, y); p.arcTo(x + w, y, x + w, y + h, r); p.arcTo(x + w, y + h, x, y + h, r); p.arcTo(x, y + h, x, y, r); p.arcTo(x, y, x + w, y, r); p.closePath();
+  }
+  function wrap(g, text, max) {
+    const out = [];
+    let line = "";
+    for (const word of String(text).split(/\s+/)) {
+      const t = line ? `${line} ${word}` : word;
+      if (g.measureText(t).width > max && line) { out.push(line); line = word; } else line = t;
+      if (out.length === 4) break;
+    }
+    if (line && out.length < 4) out.push(line);
+    return out.length ? out : ["…"];
+  }
+  function drawMarks(g, top, ns, ss) {
+    g.save();
+    g.translate(0, -top);
+    g.lineCap = "round"; g.lineJoin = "round";
+    for (const s of ss) {
+      const hex = (INKS.find((i) => i.id === s.color) || INKS[0]).hex;
+      const paths = [];
+      let head = null;
+      if (s.type === "pen") paths.push(new Path2D(penPath(s.points)));
+      else if (s.type === "rect") { const p = new Path2D(); roundRect(p, s.x, s.y, s.w, s.h, 8); paths.push(p); }
+      else if (s.type === "ellipse") { const p = new Path2D(); p.ellipse(s.x + s.w / 2, s.y + s.h / 2, s.w / 2, s.h / 2, 0, 0, Math.PI * 2); paths.push(p); }
+      else if (s.type === "arrow") { const a = arrowParts(s); paths.push(new Path2D(a.line)); head = new Path2D(`M${a.head.split(" ").join(" L")} Z`); }
+      else if (s.type === "line") paths.push(new Path2D(`M${s.x1} ${s.y1} L${s.x2} ${s.y2}`));
+      for (const p of paths) { g.strokeStyle = "rgba(10,8,14,.42)"; g.lineWidth = 7; g.stroke(p); g.strokeStyle = hex; g.lineWidth = 3.5; g.stroke(p); }
+      if (head) { g.fillStyle = hex; g.fill(head); g.strokeStyle = "rgba(10,8,14,.42)"; g.lineWidth = 2; g.stroke(head); }
+    }
+    for (const n of ns) {
+      const k = INKS.find((i) => i.id === n.color) || INKS[0];
+      g.font = '500 12.5px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
+      g.textBaseline = "top"; g.textAlign = "start";
+      const lines = wrap(g, n.text || "…", 240);
+      const tw = Math.max(...lines.map((l) => g.measureText(l).width)) + 20, th = lines.length * 16 + 10;
+      const tag = new Path2D(); roundRect(tag, n.x + 20, n.y - 13, tw, th, 12);
+      g.fillStyle = "rgba(20,17,26,.9)"; g.fill(tag);
+      g.fillStyle = "#F4F1F7"; lines.forEach((l, i) => g.fillText(l, n.x + 30, n.y - 7 + i * 16));
+      g.beginPath(); g.arc(n.x, n.y, 17.5, 0, Math.PI * 2); g.fillStyle = "rgba(20,17,26,.9)"; g.fill();
+      g.beginPath(); g.arc(n.x, n.y, 15, 0, Math.PI * 2); g.fillStyle = k.hex; g.fill();
+      g.fillStyle = k.dark; g.font = '700 13px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
+      g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(String(n.n), n.x, n.y + 0.5);
+    }
+    g.restore();
+  }
+  // Same grouping as the server's batches for the desktop (server/index.mjs, clusterItems): marks
+  // close together share one crop, at least 720×440, inside the document.
+  function clusters(ns, ss, doc) {
+    const pad = (b, p) => ({ x: b.x - p, y: b.y - p, w: b.w + 2 * p, h: b.h + 2 * p });
+    const over = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    const uni = (a, b) => { const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y); return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y }; };
+    let cs = [...ns.map((n) => ({ box: pad({ x: n.x - 24, y: n.y - 24, w: 248, h: 48 }, 160), notes: [n], shapes: [] })), ...ss.map((s) => ({ box: pad(bbox(s), 120), notes: [], shapes: [s] }))];
+    for (let merged = true; merged;) {
+      merged = false;
+      outer: for (let i = 0; i < cs.length; i++) for (let j = i + 1; j < cs.length; j++) {
+        if (over(cs[i].box, cs[j].box)) { cs[i] = { box: uni(cs[i].box, cs[j].box), notes: [...cs[i].notes, ...cs[j].notes], shapes: [...cs[i].shapes, ...cs[j].shapes] }; cs.splice(j, 1); merged = true; break outer; }
+      }
+    }
+    return cs.map((c) => {
+      let { x, y, w, h } = c.box;
+      if (w < 720) { x -= (720 - w) / 2; w = 720; }
+      if (h < 440) { y -= (440 - h) / 2; h = 440; }
+      w = Math.round(Math.min(w, doc.w)); h = Math.round(Math.min(h, doc.h));
+      x = Math.round(clamp(x, 0, doc.w - w)); y = Math.round(clamp(y, 0, doc.h - h));
+      return { ...c, clip: { x, y, width: Math.max(1, w), height: Math.max(1, h) } };
+    });
+  }
+  async function captureForSend(ns, ss) {
+    const d = docSize();
+    let top = 0, h = d.h;
+    if (h > SHOT_MAX_H) {
+      // A very long page: the stretch around the marks.
+      const ys = [...ns.map((n) => [n.y - 60, n.y + 60]), ...ss.map((s) => { const b = bbox(s); return [b.y, b.y + b.h]; })];
+      const c = (Math.min(...ys.map((v) => v[0])) + Math.max(...ys.map((v) => v[1]))) / 2;
+      top = Math.round(clamp(c - SHOT_MAX_H / 2, 0, d.h - SHOT_MAX_H));
+      h = SHOT_MAX_H;
+    }
+    let canvas = null;
+    try { canvas = await pageCanvas(d.w, top, h); } catch { canvas = null; }
+    if (!canvas) return { overview: null, top, crops: [], doc: d };
+    drawMarks(canvas.getContext("2d"), top, ns, ss);
+    const overview = await toPng(canvas);
+    if (!overview) return { overview: null, top, crops: [], doc: d };
+    const crops = [];
+    for (const c of clusters(ns, ss, d)) {
+      const y0 = Math.max(c.clip.y, top), y1 = Math.min(c.clip.y + c.clip.height, top + h);
+      if (y1 - y0 < 10) continue;
+      const cut = document.createElement("canvas");
+      cut.width = c.clip.width; cut.height = y1 - y0;
+      cut.getContext("2d").drawImage(canvas, c.clip.x, y0 - top, c.clip.width, y1 - y0, 0, 0, c.clip.width, y1 - y0);
+      const png = await toPng(cut);
+      if (png) crops.push({ clip: { x: c.clip.x, y: y0, width: c.clip.width, height: y1 - y0 }, notes: c.notes.map((x) => x.id), shapes: c.shapes.map((x) => x.id), png });
+    }
+    return { overview, top, crops, doc: d };
+  }
+
   // Session picker: every live session that has the plugin, from the registry (names only; the
   // bridge keeps the tokens). The choice is per page and lives on this session's bridge.
   async function toggleMenu() {
@@ -1384,16 +1614,6 @@ svg.ink g.draft { opacity: .9; }
   // ---------------------------------------------------------------------------
   // Public hooks for the server
   // ---------------------------------------------------------------------------
-  // Remote pages are drawn on a picture; at Send the server renders the real page and asks here
-  // what is under each mark. Scrolls to each one, since hit testing only sees the viewport.
-  api.contextFor = () => {
-    const sx = scrollX, sy = scrollY, out = { notes: {}, shapes: {} };
-    const at = (x, y, fn) => { window.scrollTo(0, Math.max(0, y - innerHeight / 2)); return fn(); };
-    for (const n of notes) out.notes[n.id] = at(n.x, n.y, () => ctxAtPoint(n.x, n.y));
-    for (const k of shapes) { const b = bbox(k); out.shapes[k.id] = at(b.x, b.y + b.h / 2, () => ctxForShape(k)); }
-    window.scrollTo(sx, sy);
-    return out;
-  };
   api.capture = (on) => { if (!host) return; host.classList.toggle("capturing", !!on); if (on) { selected = null; renderSelection(); } };
 
   // ---------------------------------------------------------------------------
