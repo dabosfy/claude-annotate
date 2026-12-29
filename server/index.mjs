@@ -194,7 +194,10 @@ const SHAPE_TYPES = new Set(["pen", "arrow", "line", "rect", "ellipse"]);
 const NOTE_STATUS = new Set(["draft", "pending", "working", "done", "skipped"]);
 const num = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v) * 10) / 10 : 0);
 // One line, no bidi overrides or invisible characters: page text can't fake batch structure or hide words.
-const str = (v, n) => (v == null ? "" : String(v).replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "").replace(/\s+/g, " ").slice(0, n));
+// Removed: format characters (bidi, zero-width, soft hyphen, Unicode tags), private-use and
+// unassigned code points, variation selectors, controls, and the blank fillers some scripts have.
+const INVISIBLE = /[\p{Cf}\p{Co}\p{Cn}\u{E0000}-\u{E007F}\uFE00-\uFE0F\u{E0100}-\u{E01EF}\u0000-\u0008\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u3164\uFFA0]/gu;
+const str = (v, n) => (v == null ? "" : String(v).replace(INVISIBLE, "").replace(/\s+/g, " ").slice(0, n));
 const cleanId = (v) => (/^[A-Za-z0-9_-]{1,32}$/.test(String(v || "")) ? String(v) : crypto.randomBytes(4).toString("hex"));
 function cleanCtx(c) {
   if (!c || typeof c !== "object") return null;
@@ -714,8 +717,8 @@ const TOOLS = [
   },
   {
     name: "annotate_reply",
-    description: "Show a short message as a toast on the annotated page (for questions or notes to the user while you work).",
-    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    description: "Show a short message as a toast on the annotated page (for questions or notes to the user while you work). batch: the batch it is about (needed when several are open).",
+    inputSchema: { type: "object", properties: { text: { type: "string" }, batch: { type: "integer" } }, required: ["text"] },
   },
   {
     name: "annotate_screenshot",
@@ -844,7 +847,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       return text("ok");
     }
     case "annotate_reply": {
-      const oldest = state.batches.find((b) => !b.done && !b.remote);
+      const open = openBatches();
+      if (args.batch == null && open.length > 1 && open.some((b) => b.device)) return text(`Several batches are open (${open.map((b) => b.id).join(", ")}): call again with batch, so the message reaches the right page.`);
+      const oldest = args.batch != null ? open.find((b) => b.id === Number(args.batch)) : open[0];
+      if (args.batch != null && !oldest) return text(`No open batch ${args.batch}.`);
       if (oldest && oldest.relayFrom) {
         const err = await relayBack(oldest, { type: "toast", text: String(args.text || "").trim() });
         return text(err ? `Not shown: the session whose page this came from didn't answer (${err}).` : "shown");
@@ -1316,7 +1322,7 @@ if(!op){$("wm").textContent="Open this from the Send button of the Annotate tool
 $("wm").textContent="Getting the page ready…";try{op.postMessage({type:"ca-ready"},"*")}catch(e){}}
 api("GET","whoami").then(start,function(){show("pair")});pair(start);
 window.addEventListener("message",function(e){if(!op||e.source!==op)return;var d=e.data||{};
-if(d.type==="ca-watch"&&!pageOrigin){pageOrigin=e.origin;(Array.isArray(d.batches)?d.batches:[]).slice(0,20).forEach(function(b){watch.add(Number(b))});reconnect();return}
+if(d.type==="ca-watch"&&!pageOrigin){pageOrigin=e.origin;var want=(Array.isArray(d.batches)?d.batches:[]).slice(0,20).map(Number);reconnect(want);return}
 if(d.type==="ca-hello"&&!pageOrigin){pageOrigin=e.origin;api("POST","numbers",{count:Math.max(0,Math.min(200,d.notes|0))}).then(function(j){tell({type:"ca-numbers",first:j.first})},function(x){err("Couldn't start: "+x.message);tell({type:"ca-error",error:x.message})});return}
 if(e.origin!==pageOrigin)return;
 if(d.type==="ca-batch"&&!payload)review(d.batch||{});
@@ -1325,7 +1331,7 @@ function blobOk(x){return x instanceof Blob&&x.type==="image/png"&&x.size<15e6}
 function review(b){var u;try{u=new URL(String(b.url))}catch(x){return err("Bad page address.")}
 if(u.origin!==pageOrigin)return err("The page address doesn't match the page that opened this window.");
 payload=b;$("org").textContent=u.origin+u.pathname;var notes=(Array.isArray(b.notes)?b.notes:[]).slice().sort(function(a,c){return a.n-c.n}),shapes=Array.isArray(b.shapes)?b.shapes:[];
-notes.forEach(function(n){var li=document.createElement("li");li.value=n.n;li.textContent=String(n.text||"").replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g,"");$("notes").appendChild(li)});
+notes.forEach(function(n){var li=document.createElement("li");li.value=n.n;li.textContent=String(n.text||"").replace(${INVISIBLE},"");$("notes").appendChild(li)});
 var pics=[b.overview].concat((b.crops||[]).map(function(c){return c&&c.png})).filter(blobOk);
 $("sum").textContent=notes.length+" note"+(notes.length===1?"":"s")+" and "+shapes.length+" mark"+(shapes.length===1?"":"s")+"."+(blobOk(b.overview)?"":" No picture of the page: it didn't allow one.");
 pics.forEach(function(x){var i=document.createElement("img");i.alt="";i.src=URL.createObjectURL(x);$("imgs").appendChild(i)});
@@ -1343,7 +1349,7 @@ if(ev.type==="progress")line("Note "+ev.n+": "+ev.status+(ev.message?" · "+ev.m
 if(ev.type==="toast")line(String(ev.text||""));
 if(ev.type==="done"){line("Done. "+(ev.summary||""));watch.delete(ev.batch);if(!watch.size)ended=true}}
 function poll(since){if(ended)return;api("GET","poll?since="+since).then(function(r){(r.events||[]).forEach(seen);poll(r.seq)},function(x){if(/paired/.test(x.message)){err(x.message);return}setTimeout(function(){poll(since)},3000)})}
-function reconnect(){show("after");$("am").textContent="Following Claude's progress for this page.";api("GET","progress").then(function(r){(r.batches||[]).forEach(function(b){if(!watch.has(b.batch))return;Object.keys(b.progress||{}).forEach(function(n){var p=b.progress[n];seen({type:"progress",n:Number(n),status:p.status,message:p.message,batch:b.batch})});if(b.done)seen({type:"done",summary:b.summary,batch:b.batch})});poll(r.seq)},function(x){err("Couldn't reconnect: "+x.message)})}
+function reconnect(want){show("after");$("am").textContent="Following Claude's progress for this page.";api("GET","progress").then(function(r){(r.batches||[]).forEach(function(b){if(want.indexOf(b.batch)<0||b.origin!==pageOrigin)return;watch.add(b.batch);Object.keys(b.progress||{}).forEach(function(n){var p=b.progress[n];seen({type:"progress",n:Number(n),status:p.status,message:p.message,batch:b.batch})});if(b.done)seen({type:"done",summary:b.summary,batch:b.batch})});poll(r.seq)},function(x){err("Couldn't reconnect: "+x.message)})}
 })();`;
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const CRC_TABLE = (() => { const t = new Int32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c; } return t; })();
@@ -1415,7 +1421,7 @@ async function remoteBatch(d, b) {
   const v = b.viewport || {}, dc = b.doc || {};
   const sections = [{ url, viewport: { width: clampI(v.w, 1, 20000), height: clampI(v.h, 1, 20000) }, doc: { w: clampI(dc.w, 1, 1e6), h: clampI(dc.h, 1, 1e6) }, top: clampI(b.top, 0, 1e6), fullPath, shots, pageState: { notes, shapes }, remote: true }];
   const batch = {
-    id, dir, notes: notes.length, pages: 1, createdAt: Date.now(), done: false, device: d.id, progress: {},
+    id, dir, notes: notes.length, pages: 1, createdAt: Date.now(), done: false, device: d.id, progress: {}, origin: new URL(url).origin,
     noteNums: notes.map((n) => n.n), marks: shapes.length, ids: [...notes, ...shapes].map((x) => x.id),
   };
   batch.content = renderContent(batch, sections);
@@ -1485,7 +1491,7 @@ async function handleRemote(req, res) {
     }
     if (req.method === "GET" && pathname === "/progress") {
       // Where this device's open (and just-finished) batches stand, for a Send window that reconnects.
-      const list = state.batches.filter((b) => b.device === d.id && d.batches.has(b.id)).slice(-10).map((b) => ({ batch: b.id, done: !!b.done, summary: b.summary || "", notes: b.noteNums, progress: b.progress }));
+      const list = state.batches.filter((b) => b.device === d.id && d.batches.has(b.id)).slice(-10).map((b) => ({ batch: b.id, origin: b.origin, done: !!b.done, summary: b.summary || "", notes: b.noteNums, progress: b.progress }));
       return send(200, { ok: true, seq: eventSeq, batches: list });
     }
     if (req.method !== "POST") return send(404, { ok: false, error: "not found" });
