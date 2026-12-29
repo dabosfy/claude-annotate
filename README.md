@@ -114,7 +114,7 @@ One Node process per session, spawned by Claude Code as an MCP server. It does t
 2. **Bridge.** The overlay talks to the process over a local HTTP port with a per-session token. State is kept per URL on the server, which is why navigation keeps your marks and a reload restores them. A `PostToolUse` hook posts the file Claude just edited, and tool results, toasts and the done summary stream back to the page over server-sent events.
 3. **Channel.** On Send, the process screenshots every annotated page (pages that aren't open right now get rendered in a temporary tab behind yours, so focus never moves), clusters nearby marks into crops, writes the PNGs to a temp dir, and pushes one `notifications/claude/channel` event into the session. Claude reads the files, edits the code, and calls `annotate_progress` per note and `annotate_done` at the end, which deletes the PNGs.
 
-The overlay mounts on local development hosts only (localhost, 127.0.0.1, private IPs, `*.localhost`, `*.test`, `*.local`, `*.internal`) and takes the bridge token off the page before any page script runs, so a third-party site opened in that window never sees it. `annotate_open` refuses other hosts.
+The overlay works on any http(s) page, but only in the browser window this session launched: it is injected there through Playwright, never into your everyday Chrome. It takes the bridge token off the page before any page script runs. On every page the overlay talks to the session through a Playwright binding (a direct page-to-process call over the DevTools protocol), so no network request goes from the page to the bridge: a site's CSP `connect-src` and Chrome's local network access rules don't get in the way, and the bridge itself stays on 127.0.0.1. The page's own scripts can see that binding, so every call carries the per-session token and the server rejects calls without it or from iframes. The overlay's styles use a constructed stylesheet and its markup goes through a Trusted Types policy, so strict `style-src` and `require-trusted-types-for` work. A site that allow-lists Trusted Types policy names blocks the overlay; for those, start the session with `ANNOTATE_BYPASS_CSP=1`, which turns CSP off for every page in the annotation window.
 
 ![Mid-batch: a toast says Sent 3 notes. Pin 1 pulses with a spinning ring while the ticker above the toolbar reads working on note 1. The Send button has turned into a breathing Claude is on it.](assets/working.png)
 
@@ -140,7 +140,7 @@ Without the flag everything still works except the push:
 | Path | What | When it goes away |
 |---|---|---|
 | `$TMPDIR/claude-annotate/<session>/batch-N/*.png` | Crops and the overviews for one batch | When Claude calls done, on Clear, when the session ends. macOS purges what a crash leaves after three days |
-| `~/.cache/claude-annotate/chrome-profile/` | The Chrome profile the annotation window uses (cookies, logins for your localhost apps) | Stays. Delete it to start fresh. A second concurrent session gets a throwaway profile that is removed on exit |
+| `~/.cache/claude-annotate/chrome-profile/` | The Chrome profile the annotation window uses (cookies, logins for the sites you annotate) | Stays. Delete it to start fresh. A second concurrent session gets a throwaway profile that is removed on exit |
 | `~/.cache/claude-annotate/sessions/<pid>.json` | The bridge port and token, so the hook can find its session | When the session ends; stale ones are pruned at startup |
 | `localStorage` of the annotated site | Where you dragged the toolbar | Never, it's one key |
 

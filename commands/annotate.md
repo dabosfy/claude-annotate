@@ -1,5 +1,5 @@
 ---
-description: Open a localhost page with drawing and note tools; what you mark comes straight back into this session
+description: Open a web page (localhost or any site) with drawing and note tools; what you mark comes straight back into this session
 argument-hint: <url> [--poll] | pull | clear | close
 ---
 

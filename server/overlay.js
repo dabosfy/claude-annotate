@@ -14,14 +14,17 @@
   const CFG = window.__CLAUDE_ANNOTATE__;
   try { delete window.__CLAUDE_ANNOTATE__; } catch { window.__CLAUDE_ANNOTATE__ = undefined; } // the token never stays on the page
   if (!CFG || window.__claudeAnnotate) return;
-  // Local development hosts only: a third-party page in this profile must never see the bridge.
-  if (!isLocalHost(location.hostname)) return;
   const F = window.fetch.bind(window), ES = window.EventSource; // taken before page scripts can patch them
+  // The server's CDP binding: the transport on any site (no network request, so no CSP or local
+  // network access check). Taken off window like the token; calls still carry the token.
+  const BRIDGE = CFG.binding && typeof window[CFG.binding] === "function" ? window[CFG.binding] : null;
+  if (CFG.binding) { try { delete window[CFG.binding]; } catch { /* non-configurable: harmless, it needs the token */ } }
+  // Sites that enforce Trusted Types reject plain strings in innerHTML. Our markup is built from
+  // escaped values, so a pass-through policy is enough. A site that allow-lists policy names
+  // blocks this one; then innerHTML throws there and the overlay cannot draw on that site.
+  const TT = (() => { try { return window.trustedTypes && window.trustedTypes.createPolicy("claude-annotate", { createHTML: (x) => x }); } catch { return null; } })();
+  const th = (x) => (TT ? TT.createHTML(x) : x);
   const RENDER_ONLY = !!CFG.renderOnly || !!window.__CLAUDE_ANNOTATE_RENDER_ONLY__;
-
-  function isLocalHost(h) {
-    return /^(localhost|127(\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0|10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2})$/.test(h) || /\.(localhost|test|local|internal)$/.test(h);
-  }
 
   // ---------------------------------------------------------------------------
   // Constants
@@ -83,7 +86,13 @@
   // Transport
   // ---------------------------------------------------------------------------
   const H = { "Content-Type": "application/json", "X-Annot-Token": CFG.token };
+  const call = async (method, p, body) => {
+    const r = await BRIDGE({ token: CFG.token, method, path: p, body });
+    if (!r || r.code >= 400) throw new Error((r && r.body && r.body.error) || `error ${r ? r.code : "?"}`);
+    return r;
+  };
   const req = async (method, p, body) => {
+    if (BRIDGE) return (await call(method, p, body)).body;
     const r = await F(CFG.endpoint + p, { method, headers: H, body: body ? JSON.stringify(body) : undefined });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || r.statusText);
@@ -233,6 +242,7 @@ svg.ink g.draft { opacity: .9; }
 .send.done .cnt { background: rgba(6,36,15,.85); }
 .send.done .cnt .ic { display: block; }
 .send.done .cnt .num { display: none; }
+.tb[disabled] { opacity: .35; }
 .danger { color: rgba(244,241,247,.55); }
 .danger:hover { color: #FF8A8A; background: rgba(255,92,92,.14); }
 .danger.armed { width: auto; padding: 0 12px; gap: 6px; display: flex; align-items: center; color: #FF8A8A; background: rgba(255,92,92,.16); box-shadow: inset 0 0 0 1px rgba(255,92,92,.4); font-weight: 600; }
@@ -309,14 +319,21 @@ svg.ink g.draft { opacity: .9; }
     host = document.createElement("claude-annotate");
     host.setAttribute("data-claude-annotate", "");
     root = host.attachShadow({ mode: "open" });
-    const style = document.createElement("style");
-    style.textContent = CSS;
-    root.appendChild(style);
+    // A constructed stylesheet is not inline CSS, so a strict style-src on the page doesn't block it.
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(CSS);
+      root.adoptedStyleSheets = [sheet];
+    } catch {
+      const style = document.createElement("style");
+      style.textContent = CSS;
+      root.appendChild(style);
+    }
 
     docLayer = el("div", "doc");
     svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("class", "ink");
-    svg.innerHTML = '<g class="shapes"></g><g class="draftg"></g>';
+    svg.innerHTML = th('<g class="shapes"></g><g class="draftg"></g>');
     shapesG = svg.firstElementChild;
     draftG = svg.lastElementChild;
     docLayer.appendChild(svg);
@@ -358,7 +375,7 @@ svg.ink g.draft { opacity: .9; }
   function el(tag, cls, html) {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
-    if (html != null) e.innerHTML = html;
+    if (html != null) e.innerHTML = th(html);
     return e;
   }
 
@@ -570,11 +587,11 @@ svg.ink g.draft { opacity: .9; }
     return `<g class="${cls}${selected === s.id ? " selected" : ""}" data-id="${s.id}">${body}${hit}</g>`;
   }
   function renderInk() {
-    shapesG.innerHTML = shapes.map((s) => shapeSvg(s)).join("");
+    shapesG.innerHTML = th(shapes.map((s) => shapeSvg(s)).join(""));
     renderDraft();
     renderSelection();
   }
-  function renderDraft() { draftG.innerHTML = draft ? shapeSvg(draft, "draft") : ""; }
+  function renderDraft() { draftG.innerHTML = th(draft ? shapeSvg(draft, "draft") : ""); }
   function renderShape(s) { // one committed shape, while it is being moved
     const g = shapesG.querySelector(`g.shape[data-id="${s.id}"]`);
     if (g) g.outerHTML = shapeSvg(s); else renderInk();
@@ -612,13 +629,13 @@ svg.ink g.draft { opacity: .9; }
   // ---------------------------------------------------------------------------
   function renderPins() {
     const keep = selBox;
-    pinsLayer.innerHTML = "";
+    pinsLayer.innerHTML = th("");
     for (const n of notes) {
       const inkDef = INKS.find((i) => i.id === n.color) || INKS[0];
       const p = el("div", `pin ${n.status || "draft"}`);
       p.dataset.id = n.id;
       p.style.cssText = `left:${n.x}px;top:${n.y}px;--ink:${inkDef.hex};--ink-dark:${inkDef.dark};--ink-soft:${inkDef.hex}55`;
-      p.innerHTML = `<span class="ring"></span><button class="dot" type="button" aria-label="Note ${n.n}"><span class="n">${n.n}</span>${svgIcon("check", 15)}</button><span class="tag" title="${esc(n.text)}">${tagHtml(n)}</span>`;
+      p.innerHTML = th(`<span class="ring"></span><button class="dot" type="button" aria-label="Note ${n.n}"><span class="n">${n.n}</span>${svgIcon("check", 15)}</button><span class="tag" title="${esc(n.text)}">${tagHtml(n)}</span>`);
       pinsLayer.appendChild(p);
     }
     if (keep) pinsLayer.appendChild(keep);
@@ -628,7 +645,7 @@ svg.ink g.draft { opacity: .9; }
     const p = pinsLayer.querySelector(`.pin[data-id="${n.id}"]`);
     if (!p) return renderPins();
     p.className = `pin ${n.status || "draft"}`;
-    p.querySelector(".tag").innerHTML = tagHtml(n);
+    p.querySelector(".tag").innerHTML = th(tagHtml(n));
   }
   function wigglePins(stagger = 50) {
     [...pinsLayer.querySelectorAll(".pin .dot")].forEach((d, i) => {
@@ -655,11 +672,11 @@ svg.ink g.draft { opacity: .9; }
     const inkDef = INKS.find((i) => i.id === note.color) || INKS[0];
     popover.style.setProperty("--ink", inkDef.hex);
     popover.style.setProperty("--ink-dark", inkDef.dark);
-    popover.innerHTML = `
+    popover.innerHTML = th(`
       <div class="head"><span class="num">${note.n}</span><span class="title">${isNew ? "What should change here?" : "Note " + note.n}</span>
         <button class="tb del" type="button" title="Delete note">${svgIcon("trash", 15)}</button></div>
       <textarea placeholder="e.g. make this less loud, same style as the card on the left" rows="2" maxlength="600"></textarea>
-      <div class="hint"><span><kbd>↵</kbd> save · <kbd>⇧↵</kbd> line · <kbd>esc</kbd> ${isNew ? "discard" : "close"}</span><button class="ok" type="button">${svgIcon("check", 13)} Save</button></div>`;
+      <div class="hint"><span><kbd>↵</kbd> save · <kbd>⇧↵</kbd> line · <kbd>esc</kbd> ${isNew ? "discard" : "close"}</span><button class="ok" type="button">${svgIcon("check", 13)} Save</button></div>`);
     const ta = popover.querySelector("textarea");
     ta.value = text || "";
     popover.classList.remove("hidden");
@@ -710,7 +727,7 @@ svg.ink g.draft { opacity: .9; }
   function closePopover() {
     const was = popNote;
     popover.classList.add("hidden");
-    popover.innerHTML = "";
+    popover.innerHTML = th("");
     popNote = null;
     stashDraft(null);
     if (was) { const d = pinsLayer.querySelector(`.pin[data-id="${was.id}"] .dot`); if (d) d.focus({ preventScroll: true }); }
@@ -839,14 +856,18 @@ svg.ink g.draft { opacity: .9; }
       ${btn("note", "Note", "N", tool === "note" && mode === "draw" ? "on" : "")}
       ${btn("select", "Select", "S", tool === "select" && mode === "draw" ? "on" : "")}
       <span class="sep"></span>
-      <span class="inks">${INKS.map((i, idx) => `<button class="inkb${ink.id === i.id ? " on" : ""}" type="button" data-ink="${i.id}" style="--c:${i.hex}" aria-label="${i.id} ink" title="${i.id} (${idx + 1})"></button>`).join("")}</span>
+      <span class="inks">${INKS.map((i, idx) => `<button class="inkb${ink.id === i.id ? " on" : ""}" type="button" data-ink="${i.id}" aria-label="${i.id} ink" title="${i.id} (${idx + 1})"></button>`).join("")}</span>
       <span class="sep"></span>
-      <button class="tb" type="button" data-act="undo" aria-label="Undo" ${undo.length ? "" : "disabled style='opacity:.35'"}>${svgIcon("undo")}<span class="kbd">Undo<b>⌘Z</b></span></button>
+      <button class="tb" type="button" data-act="undo" aria-label="Undo" ${undo.length ? "" : "disabled"}>${svgIcon("undo")}<span class="kbd">Undo<b>⌘Z</b></span></button>
       <span class="sep"></span>
-      <button class="tb" type="button" data-act="copy" aria-label="Copy image" ${!notes.length && !shapes.length ? "disabled style='opacity:.35'" : ""}>${svgIcon("copy")}<span class="kbd">Copy image<b>C</b></span></button>
+      <button class="tb" type="button" data-act="copy" aria-label="Copy image" ${!notes.length && !shapes.length ? "disabled" : ""}>${svgIcon("copy")}<span class="kbd">Copy image<b>C</b></span></button>
       <button class="send ${s.cls}" type="button" data-act="send" ${s.disabled ? "disabled" : ""}><span class="live"></span><span class="label">${s.label}</span>${s.count || s.cls === "done" ? `<span class="cnt"><span class="num">${s.count || ""}</span>${svgIcon("check", 13)}</span>` : ""}</button>
       <button class="tb danger${clearArmed ? " armed" : ""}${phase === "done" && !clearArmed ? " glow" : ""}" type="button" data-act="clear" aria-label="Clear everything">${svgIcon("trash")}${clearArmed ? "<span>Sure?</span>" : `<span class="kbd">Clear all pages</span>`}</button>`;
-    if (html !== lastBar) { lastBar = html; bar.innerHTML = html; }
+    if (html !== lastBar) {
+      lastBar = html;
+      bar.innerHTML = th(html);
+      for (const b of bar.querySelectorAll(".inkb")) b.style.setProperty("--c", (INKS.find((i) => i.id === b.dataset.ink) || INKS[0]).hex); // CSSOM, not a style attribute
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1114,6 +1135,12 @@ svg.ink g.draft { opacity: .9; }
     clearTimeout(saveTimer);
     const png = (async () => {
       try { await req("PUT", "/state", { url: pageUrl(), shapes, notes }); } catch { /* the overlay still has them */ }
+      if (BRIDGE) {
+        const r = await call("POST", "/copy", { url: pageUrl() });
+        const bin = atob(r.png), bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new Blob([bytes], { type: "image/png" });
+      }
       const r = await F(CFG.endpoint + "/copy", { method: "POST", headers: H, body: JSON.stringify({ url: pageUrl() }) });
       if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || r.statusText); }
       return r.blob();
@@ -1156,7 +1183,7 @@ svg.ink g.draft { opacity: .9; }
   }
   let tickerTimer = null;
   function tick(text, mono) {
-    ticker.innerHTML = mono ? `Claude · <span class="mono">${esc(text)}</span>` : esc(text);
+    ticker.innerHTML = th(mono ? `Claude · <span class="mono">${esc(text)}</span>` : esc(text));
     ticker.classList.add("show");
     clearTimeout(tickerTimer);
     tickerTimer = setTimeout(() => ticker.classList.remove("show"), 6000);
@@ -1179,39 +1206,58 @@ svg.ink g.draft { opacity: .9; }
   }
   function connectSse() {
     setLink("connecting");
+    if (BRIDGE) return pollEvents();
     sse = new ES(`${CFG.endpoint}/events?t=${CFG.token}`);
     sse.onopen = () => setLink("on");
     sse.onerror = () => setLink("off");
     sse.onmessage = (ev) => {
       let m; try { m = JSON.parse(ev.data); } catch { return; }
-      if (m.type === "progress" || m.type === "done" || m.type === "status" || m.type === "toast") clearTimeout(quietTimer);
-      switch (m.type) {
-        case "hello": setLink("on"); if (m.totals) { totals = m.totals; renderToolbar(); } break;
-        case "progress": {
-          const n = notes.find((k) => k.n === m.n);
-          if (n) { n.status = m.status; if (m.message) n.result = m.message; updatePin(n); }
-          tick(m.status === "working" ? `working on note ${m.n}` : m.status === "done" ? `note ${m.n} done${m.message ? " · " + m.message : ""}` : `note ${m.n} skipped${m.message ? " · " + m.message : ""}`);
-          if (m.status === "done") { const d = pinsLayer.querySelector(`.pin[data-id="${n ? n.id : ""}"] .dot`); if (d) d.classList.add("wiggle"); }
-          break;
-        }
-        case "status": tick(m.text, true); break;
-        case "toast": toast(m.text); break;
-        case "sent": if (!draft && !popNote && !drag) hydrate(); break; // another tab sent; don't clobber work in progress
-        case "done":
-          for (const n of notes) if (n.batch && (!m.batch || n.batch === m.batch) && (n.status === "pending" || n.status === "working")) { n.status = "done"; updatePin(n); }
-          phase = "done";
-          totals.open = 0;
-          renderToolbar();
-          toast(m.summary ? `Done. ${m.summary}` : "Done.", "ok");
-          wigglePins(70);
-          break;
-        case "clear":
-          shapes = []; notes = []; selected = null; phase = "idle"; undo.length = 0; redo.length = 0;
-          totals = { notes: 0, shapes: 0, pages: 0, unsent: 0, open: 0, batches: 0 };
-          closePopover(); renderInk(); renderPins(); renderToolbar();
-          break;
-      }
+      onEvent(m);
     };
+  }
+  // Binding transport: a long poll (the server holds each call up to 25 s) instead of an EventSource.
+  async function pollEvents() {
+    let since = -1;
+    for (;;) {
+      try {
+        const r = await req("GET", `/poll?since=${since}`);
+        setLink("on");
+        since = r.seq;
+        for (const m of r.events) onEvent(m);
+      } catch {
+        setLink("off");
+        await new Promise((res) => setTimeout(res, 2000));
+      }
+    }
+  }
+  function onEvent(m) {
+    if (m.type === "progress" || m.type === "done" || m.type === "status" || m.type === "toast") clearTimeout(quietTimer);
+    switch (m.type) {
+      case "hello": setLink("on"); if (m.totals) { totals = m.totals; renderToolbar(); } break;
+      case "progress": {
+        const n = notes.find((k) => k.n === m.n);
+        if (n) { n.status = m.status; if (m.message) n.result = m.message; updatePin(n); }
+        tick(m.status === "working" ? `working on note ${m.n}` : m.status === "done" ? `note ${m.n} done${m.message ? " · " + m.message : ""}` : `note ${m.n} skipped${m.message ? " · " + m.message : ""}`);
+        if (m.status === "done") { const d = pinsLayer.querySelector(`.pin[data-id="${n ? n.id : ""}"] .dot`); if (d) d.classList.add("wiggle"); }
+        break;
+      }
+      case "status": tick(m.text, true); break;
+      case "toast": toast(m.text); break;
+      case "sent": if (!draft && !popNote && !drag) hydrate(); break; // another tab sent; don't clobber work in progress
+      case "done":
+        for (const n of notes) if (n.batch && (!m.batch || n.batch === m.batch) && (n.status === "pending" || n.status === "working")) { n.status = "done"; updatePin(n); }
+        phase = "done";
+        totals.open = 0;
+        renderToolbar();
+        toast(m.summary ? `Done. ${m.summary}` : "Done.", "ok");
+        wigglePins(70);
+        break;
+      case "clear":
+        shapes = []; notes = []; selected = null; phase = "idle"; undo.length = 0; redo.length = 0;
+        totals = { notes: 0, shapes: 0, pages: 0, unsent: 0, open: 0, batches: 0 };
+        closePopover(); renderInk(); renderPins(); renderToolbar();
+        break;
+    }
   }
 
   // ---------------------------------------------------------------------------

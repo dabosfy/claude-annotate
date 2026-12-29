@@ -44,10 +44,10 @@ console.log("✓ 9 tools, no debug tool without ANNOTATE_DEBUG");
 const pull = await client.callTool({ name: "annotate_pull", arguments: {} });
 assert.match(pull.content[0].text, /"status": "empty"/);
 await assert.rejects(client.callTool({ name: "annotate_open", arguments: { url: "ftp://nope" } }), /http/, "rejects non-http urls");
-await assert.rejects(client.callTool({ name: "annotate_open", arguments: { url: "https://example.com/" } }), /local development hosts only/, "rejects non-local hosts");
+await assert.rejects(client.callTool({ name: "annotate_open", arguments: { url: "file:///etc/passwd" } }), /http:\/\/ or https:\/\//, "rejects non-web urls");
 const waited = await client.callTool({ name: "annotate_wait", arguments: { timeout_s: 5 } });
 assert.match(waited.content[0].text, /"status": "closed"/, "wait reports closed when no browser is open");
-console.log("✓ pull is empty, bad and non-local urls rejected, wait says closed");
+console.log("✓ pull is empty, bad and non-web urls rejected, wait says closed");
 
 // Session file for the hook, keyed by the parent pid (this process).
 const sessions = path.join(os.homedir(), ".cache", "claude-annotate", "sessions");

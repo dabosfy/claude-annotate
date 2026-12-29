@@ -30,6 +30,7 @@ const log = (...a) => process.stderr.write(`annotate: ${a.join(" ")}\n`);
 const PARENT_PID = process.ppid; // Claude Code. Captured now: it reads as 1 once the parent is gone.
 const TOKEN = crypto.randomBytes(18).toString("hex");
 const SESSION = TOKEN.slice(0, 8);
+const BINDING = `__claudeAnnotateBridge_${crypto.randomBytes(6).toString("hex")}`; // not derived from the token; the overlay takes it off window before page scripts run
 const CACHE_DIR = path.join(os.homedir(), ".cache", "claude-annotate");
 const PROFILE_DIR = path.join(CACHE_DIR, "chrome-profile");
 const SESSIONS_DIR = path.join(CACHE_DIR, "sessions");
@@ -66,6 +67,48 @@ function broadcast(obj) {
   for (const res of state.listeners) {
     try { res.write(data); } catch { /* gone */ }
   }
+  // Pages on the binding transport long-poll this log instead of holding an EventSource.
+  events.push({ seq: ++eventSeq, msg: obj });
+  if (events.length > 200) events.splice(0, events.length - 200);
+  for (const w of [...pollers]) w();
+}
+const events = []; // { seq, msg }
+let eventSeq = 0;
+const pollers = new Set();
+async function pollEvents(since, timeoutMs = 25000) {
+  // since < 0: a page that just connected. It gets a hello and the current position.
+  if (since < 0) return { seq: eventSeq, events: [{ type: "hello", mode: state.mode, totals: totals() }] };
+  const pending = () => events.filter((e) => e.seq > since);
+  if (!pending().length) {
+    await new Promise((resolve) => {
+      const done = () => { clearTimeout(t); pollers.delete(done); resolve(); };
+      const t = setTimeout(done, timeoutMs);
+      pollers.add(done);
+    });
+  }
+  return { seq: eventSeq, events: pending().map((e) => e.msg) };
+}
+
+// The overlay's transport on every page: a CDP binding, so the page never makes a network
+// request to the bridge. That is what lets it work on any site: a page's CSP (connect-src)
+// and Chrome's local network access rules apply to fetch, not to bindings. The page's own
+// scripts can see the binding too, so every call still carries the per-session token.
+async function exposeBridge(ctx) {
+  await ctx.exposeBinding(BINDING, async (source, call) => {
+    try {
+      if (!call || call.token !== TOKEN) return { code: 403, body: { ok: false, error: "forbidden" } };
+      if (source.frame !== source.page.mainFrame()) return { code: 403, body: { ok: false, error: "main frame only" } };
+      const pathname = String(call.path || "").split("?")[0];
+      const params = new URL(String(call.path || ""), "http://x").searchParams;
+      if (pathname === "/poll") return { code: 200, body: await pollEvents(Number(params.get("since") ?? -1)) };
+      const out = await route(String(call.method || "GET"), pathname, params, call.body || {});
+      if (Buffer.isBuffer(out.body)) return { code: out.code, png: out.body.toString("base64") };
+      return out;
+    } catch (e) {
+      log(`binding error: ${e.message}`);
+      return { code: 500, body: { ok: false, error: e.message } };
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -76,7 +119,7 @@ let mainPage = null;
 let sessionProfile = null;
 
 function bootstrapSource(renderOnly = false) {
-  return `window.__CLAUDE_ANNOTATE__ = ${JSON.stringify({ endpoint, token: TOKEN, renderOnly, version: VERSION })};\n${OVERLAY_SRC}`;
+  return `window.__CLAUDE_ANNOTATE__ = ${JSON.stringify({ endpoint, token: TOKEN, binding: BINDING, renderOnly, version: VERSION })};\n${OVERLAY_SRC}`;
 }
 
 let launching = null;
@@ -94,6 +137,9 @@ async function launchBrowser() {
     ignoreDefaultArgs: ["--enable-automation"],
     args: ["--window-size=1440,1000", "--no-first-run", "--no-default-browser-check", "--disable-infobars"],
   };
+  // Opt-in escape hatch for sites whose CSP allow-lists Trusted Types policy names (the overlay
+  // can't render there). It turns CSP off for every page in this window, so it stays off by default.
+  if (process.env.ANNOTATE_BYPASS_CSP === "1") opts.bypassCSP = true;
   if (BROWSER_CHANNEL !== "chromium") opts.channel = BROWSER_CHANNEL;
   try {
     context = await chromium.launchPersistentContext(PROFILE_DIR, opts);
@@ -117,6 +163,7 @@ async function launchBrowser() {
     mainPage = null;
     log("browser closed");
   });
+  await exposeBridge(context);
   await context.addInitScript(bootstrapSource(false));
   return context;
 }
@@ -124,21 +171,18 @@ async function launchBrowser() {
 function sameUrl(a, b) {
   try { return new URL(a).href === new URL(b).href; } catch { return a === b; }
 }
-// Mirrors isLocalHost() in overlay.js: the overlay only mounts there, so opening anything else is useless.
-const LOCAL_HOST = /^(localhost|127(\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0|10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2})$/;
-function assertLocal(url) {
+// Any http(s) page. The overlay only exists in the browser this session launched, and the
+// bridge stays on 127.0.0.1 behind the per-session token.
+function assertWebUrl(url) {
   let u;
   try { u = new URL(url); } catch { throw new Error("url must be a full http:// or https:// URL"); }
   if (!/^https?:$/.test(u.protocol)) throw new Error("url must start with http:// or https://");
-  if (!LOCAL_HOST.test(u.hostname) && !/\.(localhost|test|local|internal)$/.test(u.hostname)) {
-    throw new Error(`annotate works on local development hosts only (localhost, 127.0.0.1, private IPs, *.localhost, *.test, *.local). Got ${u.hostname}.`);
-  }
   return u.href;
 }
 
 // The user's tab. A second /annotate navigates it in place rather than opening another tab.
 async function openUrl(url) {
-  url = assertLocal(url);
+  url = assertWebUrl(url);
   const ctx = await ensureBrowser();
   const live = ctx.pages().filter((p) => !p.isClosed());
   const page = live.find((p) => sameUrl(p.url(), url)) || (mainPage && !mainPage.isClosed() ? mainPage : null) || live[0] || (await ctx.newPage());
@@ -558,7 +602,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
     case "annotate_screenshot": {
       // A url renders in a tab behind the user's (or reuses one already on it): never navigate the tab they're annotating.
-      let { page, temp } = args.url ? await pageFor(assertLocal(String(args.url))) : { page: mainPage && !mainPage.isClosed() ? mainPage : null, temp: false };
+      let { page, temp } = args.url ? await pageFor(assertWebUrl(String(args.url))) : { page: mainPage && !mainPage.isClosed() ? mainPage : null, temp: false };
       // full on the user's tab would resize it for the capture: render a copy behind it instead
       if (page && args.full && !temp) ({ page, temp } = await pageFor(page.url(), true));
       if (!page) throw new Error("No page open. Pass a url.");
@@ -663,6 +707,58 @@ function totals() {
   return { notes, shapes, pages, unsent, open, batches: state.batches.length };
 }
 
+// One router for both transports: the HTTP bridge (localhost pages, the edit hook) and the
+// in-browser binding (every page; see exposeBridge). Returns { code, body }, body is an object or a PNG Buffer.
+async function route(method, pathname, params, body) {
+  if (method === "GET" && pathname === "/state") {
+    const page = params.get("url") || "";
+    const p = state.pages.get(page) || { shapes: [], notes: [] };
+    return { code: 200, body: { ok: true, shapes: p.shapes, notes: p.notes, totals: totals(), mode: state.mode } };
+  }
+  if (method === "PUT" && pathname === "/state") {
+    const page = String(body.url || "");
+    if (!page) return { code: 400, body: { ok: false, error: "url required" } };
+    const p = pageState(page);
+    p.shapes = Array.isArray(body.shapes) ? body.shapes.slice(0, 500) : [];
+    p.notes = Array.isArray(body.notes) ? body.notes.slice(0, 200) : [];
+    for (const n of p.notes) if (n.n >= state.nextNote) state.nextNote = n.n + 1;
+    return { code: 200, body: { ok: true, totals: totals() } };
+  }
+  if (method === "POST" && pathname === "/note/next") {
+    return { code: 200, body: { ok: true, n: state.nextNote++ } };
+  }
+  if (method === "POST" && pathname === "/send") {
+    if (state.sending) return { code: 409, body: { ok: false, error: "busy" } };
+    state.sending = true;
+    try {
+      let batch;
+      try { batch = await buildBatch(); } catch (e) { return { code: 400, body: { ok: false, error: e.message } }; }
+      const pushed = await deliver(batch);
+      log(`batch ${batch.id}: ${batch.notes} notes on ${batch.pages} page(s) → ${pushed ? "written to the channel" : state.mode === "poll" ? "handed to waiter" : "queued (pull)"}`);
+      broadcast({ type: "sent", batch: batch.id, notes: batch.notes, pages: batch.pages, pushed, mode: state.mode });
+      return { code: 200, body: { ok: true, batch: batch.id, notes: batch.notes, pages: batch.pages, pushed, mode: state.mode, totals: totals() } };
+    } finally {
+      state.sending = false;
+    }
+  }
+  if (method === "POST" && pathname === "/copy") {
+    // One PNG of the page as the user sees it, marks and notes included, for the overlay's Copy button.
+    const page = String(body.url || "");
+    if (!page) return { code: 400, body: { ok: false, error: "url required" } };
+    try { return { code: 200, body: await snapshotPage(page) }; } catch (e) { return { code: 500, body: { ok: false, error: e.message } }; }
+  }
+  if (method === "POST" && pathname === "/status") {
+    broadcast({ type: "status", text: String(body.text || "").slice(0, 200) });
+    return { code: 200, body: { ok: true } };
+  }
+  if (method === "POST" && pathname === "/clear") {
+    if (state.sending) return { code: 409, body: { ok: false, error: "busy" } };
+    await clearAll();
+    return { code: 200, body: { ok: true } };
+  }
+  return { code: 404, body: { ok: false, error: "not found" } };
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://localhost");
@@ -680,62 +776,13 @@ const server = http.createServer(async (req, res) => {
       req.on("close", () => { clearInterval(ping); state.listeners.delete(res); });
       return;
     }
-    if (req.method === "GET" && url.pathname === "/state") {
-      const page = url.searchParams.get("url") || "";
-      const p = state.pages.get(page) || { shapes: [], notes: [] };
-      return json(res, 200, { ok: true, shapes: p.shapes, notes: p.notes, totals: totals(), mode: state.mode });
+    const raw = req.method === "GET" ? "" : await readBody(req);
+    const out = await route(req.method, url.pathname, url.searchParams, JSON.parse(raw || "{}"));
+    if (Buffer.isBuffer(out.body)) {
+      res.writeHead(out.code, { ...CORS, "Content-Type": "image/png", "Cache-Control": "no-store" });
+      return res.end(out.body);
     }
-    if (req.method === "PUT" && url.pathname === "/state") {
-      const body = JSON.parse((await readBody(req)) || "{}");
-      const page = String(body.url || "");
-      if (!page) return json(res, 400, { ok: false, error: "url required" });
-      const p = pageState(page);
-      p.shapes = Array.isArray(body.shapes) ? body.shapes.slice(0, 500) : [];
-      p.notes = Array.isArray(body.notes) ? body.notes.slice(0, 200) : [];
-      for (const n of p.notes) if (n.n >= state.nextNote) state.nextNote = n.n + 1;
-      return json(res, 200, { ok: true, totals: totals() });
-    }
-    if (req.method === "POST" && url.pathname === "/note/next") {
-      return json(res, 200, { ok: true, n: state.nextNote++ });
-    }
-    if (req.method === "POST" && url.pathname === "/send") {
-      if (state.sending) return json(res, 409, { ok: false, error: "busy" });
-      state.sending = true;
-      try {
-        let batch;
-        try { batch = await buildBatch(); } catch (e) { return json(res, 400, { ok: false, error: e.message }); }
-        const pushed = await deliver(batch);
-        log(`batch ${batch.id}: ${batch.notes} notes on ${batch.pages} page(s) → ${pushed ? "written to the channel" : state.mode === "poll" ? "handed to waiter" : "queued (pull)"}`);
-        broadcast({ type: "sent", batch: batch.id, notes: batch.notes, pages: batch.pages, pushed, mode: state.mode });
-        return json(res, 200, { ok: true, batch: batch.id, notes: batch.notes, pages: batch.pages, pushed, mode: state.mode, totals: totals() });
-      } finally {
-        state.sending = false;
-      }
-    }
-    if (req.method === "POST" && url.pathname === "/copy") {
-      // One PNG of the page as the user sees it, marks and notes included, for the overlay's Copy button.
-      const body = JSON.parse((await readBody(req)) || "{}");
-      const page = String(body.url || "");
-      if (!page) return json(res, 400, { ok: false, error: "url required" });
-      try {
-        const png = await snapshotPage(page);
-        res.writeHead(200, { ...CORS, "Content-Type": "image/png", "Cache-Control": "no-store" });
-        return res.end(png);
-      } catch (e) {
-        return json(res, 500, { ok: false, error: e.message });
-      }
-    }
-    if (req.method === "POST" && url.pathname === "/status") {
-      const body = JSON.parse((await readBody(req)) || "{}");
-      broadcast({ type: "status", text: String(body.text || "").slice(0, 200) });
-      return json(res, 200, { ok: true });
-    }
-    if (req.method === "POST" && url.pathname === "/clear") {
-      if (state.sending) return json(res, 409, { ok: false, error: "busy" });
-      await clearAll();
-      return json(res, 200, { ok: true });
-    }
-    return json(res, 404, { ok: false, error: "not found" });
+    return json(res, out.code, out.body);
   } catch (e) {
     log(`http error: ${e.message}`);
     return json(res, 500, { ok: false, error: e.message });
