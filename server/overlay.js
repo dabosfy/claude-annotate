@@ -47,6 +47,7 @@
     trash: '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>',
     send: '<path d="M22 2 11 13"/><path d="m22 2-7 20-4-9-9-4 20-7z"/>',
     check: '<path d="M20 6 9 17l-5-5"/>',
+    copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
     x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     grip: '<circle cx="9" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.4" fill="currentColor" stroke="none"/>',
   };
@@ -235,7 +236,7 @@ svg.ink g.draft { opacity: .9; }
 .danger { color: rgba(244,241,247,.55); }
 .danger:hover { color: #FF8A8A; background: rgba(255,92,92,.14); }
 .danger.armed { width: auto; padding: 0 12px; gap: 6px; display: flex; align-items: center; color: #FF8A8A; background: rgba(255,92,92,.16); box-shadow: inset 0 0 0 1px rgba(255,92,92,.4); font-weight: 600; }
-.danger.glow { animation: glow 1.6s ease-in-out infinite; color: #F4F1F7; }
+.danger.glow { animation: glow 1.6s ease-in-out 3; color: #F4F1F7; } /* finite: an endless animation keeps the page repainting */
 
 .ticker { position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%); padding: 6px 12px; border-radius: 999px; white-space: nowrap;
   background: rgba(20,17,26,.78); color: rgba(244,241,247,.8); font-size: 12px; font-weight: 500; letter-spacing: .01em;
@@ -842,6 +843,7 @@ svg.ink g.draft { opacity: .9; }
       <span class="sep"></span>
       <button class="tb" type="button" data-act="undo" aria-label="Undo" ${undo.length ? "" : "disabled style='opacity:.35'"}>${svgIcon("undo")}<span class="kbd">Undo<b>⌘Z</b></span></button>
       <span class="sep"></span>
+      <button class="tb" type="button" data-act="copy" aria-label="Copy image" ${!notes.length && !shapes.length ? "disabled style='opacity:.35'" : ""}>${svgIcon("copy")}<span class="kbd">Copy image<b>C</b></span></button>
       <button class="send ${s.cls}" type="button" data-act="send" ${s.disabled ? "disabled" : ""}><span class="live"></span><span class="label">${s.label}</span>${s.count || s.cls === "done" ? `<span class="cnt"><span class="num">${s.count || ""}</span>${svgIcon("check", 13)}</span>` : ""}</button>
       <button class="tb danger${clearArmed ? " armed" : ""}${phase === "done" && !clearArmed ? " glow" : ""}" type="button" data-act="clear" aria-label="Clear everything">${svgIcon("trash")}${clearArmed ? "<span>Sure?</span>" : `<span class="kbd">Clear all pages</span>`}</button>`;
     if (html !== lastBar) { lastBar = html; bar.innerHTML = html; }
@@ -905,6 +907,7 @@ svg.ink g.draft { opacity: .9; }
         case "mode": return setMode(mode === "draw" ? "browse" : "draw");
         case "undo": return doUndo();
         case "send": return send();
+        case "copy": return copyImage();
         case "clear": return armClear();
       }
     });
@@ -1065,6 +1068,7 @@ svg.ink g.draft { opacity: .9; }
     if (mode === "browse" && !(k in KEYS) && k !== "v") return;
     if (k === "v") { setMode(mode === "draw" ? "browse" : "draw"); return; }
     if (k in KEYS) { setTool(KEYS[k]); return; }
+    if (k === "c" && mode === "draw") { e.preventDefault(); copyImage(); return; }
     if (/^[1-4]$/.test(k)) { ink = INKS[Number(k) - 1]; applyInk(); renderToolbar(); return; }
     if ((e.key === "Backspace" || e.key === "Delete") && selected) { e.preventDefault(); deleteSelected(); }
   }
@@ -1098,6 +1102,41 @@ svg.ink g.draft { opacity: .9; }
       phase = "idle";
       renderToolbar();
       toast(e.message === "Nothing to send yet." ? "Draw something or drop a note first." : e.message === "busy" ? "Still sending the last batch, one moment." : `Couldn't send: ${e.message}`);
+    }
+  }
+  // Copy: one PNG of the page with the marks and notes, for pasting into any chat.
+  // The ClipboardItem gets a promise so the write happens inside this click's user activation.
+  let copying = false;
+  async function copyImage() {
+    if (copying) return;
+    if (!popover.classList.contains("hidden")) commitPopover();
+    copying = true;
+    clearTimeout(saveTimer);
+    const png = (async () => {
+      try { await req("PUT", "/state", { url: pageUrl(), shapes, notes }); } catch { /* the overlay still has them */ }
+      const r = await F(CFG.endpoint + "/copy", { method: "POST", headers: H, body: JSON.stringify({ url: pageUrl() }) });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || r.statusText); }
+      return r.blob();
+    })();
+    try {
+      if (!navigator.clipboard || !window.ClipboardItem) throw new Error("no clipboard");
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+      toast("Copied. Paste it into any chat.", "ok");
+    } catch (e) {
+      // No clipboard access (http on a non-local host, or the browser said no): hand over the file instead.
+      try {
+        const blob = await png;
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `annotate-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.png`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+        toast("Couldn't copy, downloaded the image instead.");
+      } catch (e2) {
+        toast(`Couldn't copy: ${e2.message}`);
+      }
+    } finally {
+      copying = false;
     }
   }
   function armClear() {

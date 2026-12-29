@@ -62,6 +62,8 @@ assert.equal(unauth.status, 403, "bridge needs the token");
 const viaQuery = await fetch(`${endpoint}/state?url=x&t=${token}`);
 assert.equal(viaQuery.status, 403, "query token only works for /events");
 const H = { "Content-Type": "application/json", "X-Annot-Token": token };
+assert.equal((await fetch(`${endpoint}/copy`, { method: "POST", body: "{}" })).status, 403, "copy needs the token");
+assert.equal((await fetch(`${endpoint}/copy`, { method: "POST", headers: H, body: "{}" })).status, 400, "copy needs a url");
 const url = "http://localhost:1/";
 const put = await (await fetch(`${endpoint}/state`, { method: "PUT", headers: H, body: JSON.stringify({ url, shapes: [{ id: "s", type: "rect", color: "pink", x: 1, y: 1, w: 10, h: 10 }], notes: [{ id: "n", n: 1, x: 2, y: 2, color: "pink", text: "hi" }] }) })).json();
 assert.deepEqual(put.totals, { notes: 1, shapes: 1, pages: 1, unsent: 2, open: 0, batches: 0 });

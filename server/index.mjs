@@ -329,6 +329,19 @@ function renderContent(batch, sections) {
   return out;
 }
 
+// The user's tab as they see it, with the overlay in capture mode (no toolbar, notes expanded).
+async function snapshotPage(url) {
+  const { page, temp } = await pageFor(url);
+  try {
+    await page.evaluate(() => window.__claudeAnnotate && window.__claudeAnnotate.capture(true));
+    await page.waitForTimeout(80);
+    return await shoot(page, { fullPage: temp, scale: "css", type: "png" });
+  } finally {
+    await page.evaluate(() => window.__claudeAnnotate && window.__claudeAnnotate.capture(false)).catch(() => {});
+    if (temp) await page.close().catch(() => {});
+  }
+}
+
 async function buildBatch() {
   // Snapshot: a PUT /state during the build replaces the live arrays.
   const pages = [...state.pages.entries()]
@@ -697,6 +710,19 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true, batch: batch.id, notes: batch.notes, pages: batch.pages, pushed, mode: state.mode, totals: totals() });
       } finally {
         state.sending = false;
+      }
+    }
+    if (req.method === "POST" && url.pathname === "/copy") {
+      // One PNG of the page as the user sees it, marks and notes included, for the overlay's Copy button.
+      const body = JSON.parse((await readBody(req)) || "{}");
+      const page = String(body.url || "");
+      if (!page) return json(res, 400, { ok: false, error: "url required" });
+      try {
+        const png = await snapshotPage(page);
+        res.writeHead(200, { ...CORS, "Content-Type": "image/png", "Cache-Control": "no-store" });
+        return res.end(png);
+      } catch (e) {
+        return json(res, 500, { ok: false, error: e.message });
       }
     }
     if (req.method === "POST" && url.pathname === "/status") {
