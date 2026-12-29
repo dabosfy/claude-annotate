@@ -5,6 +5,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -73,10 +74,17 @@ assert.equal(next.n, 2, "note numbering continues after the highest stored note"
 const got = await (await fetch(`${endpoint}/state?url=${encodeURIComponent(url)}`, { headers: H })).json();
 assert.equal(got.notes[0].text, "hi");
 assert.equal(got.mode, "channel");
-await client.callTool({ name: "annotate_progress", arguments: { note: 1, status: "working" } });
+const prog = await client.callTool({ name: "annotate_progress", arguments: { note: 1, status: "working" } });
+assert.match(prog.content[0].text, /No open batch/, "progress only touches notes that were sent");
 const after = await (await fetch(`${endpoint}/state?url=${encodeURIComponent(url)}`, { headers: H })).json();
-assert.equal(after.notes[0].status, "working", "progress mutates the stored note");
-console.log("✓ bridge: token gate, state round trip, note numbering, progress");
+assert.equal(after.notes[0].status, "draft", "an unsent note stays a draft");
+assert.equal((await fetch(`${endpoint}/state?url=x`, { headers: { ...H, Origin: "https://evil.example" } })).status, 403, "web pages can't call the bridge");
+assert.equal((await fetch(`${endpoint}/state`, { method: "PUT", headers: H, body: JSON.stringify({ url: "file:///etc/passwd", shapes: [], notes: [] }) })).status, 400, "only http(s) pages");
+assert.equal((await fetch(`${endpoint}/copy`, { method: "POST", headers: H, body: JSON.stringify({ url: "file:///etc/passwd" }) })).status, 400, "copy renders http(s) only");
+const xss = await (await fetch(`${endpoint}/state`, { method: "PUT", headers: H, body: JSON.stringify({ url: "http://localhost:2/", shapes: [{ id: "<x>", type: "rect", color: "red\"><img>", x: "1<img>", y: 1, w: 1, h: 1 }], notes: [{ id: "a", n: "1<img src=x>", text: "t" }] }) })).json();
+const clean = await (await fetch(`${endpoint}/state?url=${encodeURIComponent("http://localhost:2/")}`, { headers: H })).json();
+assert.ok(xss.ok && clean.notes.length === 0 && clean.shapes[0].color === "pink" && clean.shapes[0].x === 0 && /^[A-Za-z0-9_-]+$/.test(clean.shapes[0].id), "marks and notes are validated");
+console.log("✓ bridge: token gate, no browsers, http(s) only, validation, state round trip, note numbering, progress");
 
 // Session registry and pairing.
 assert.equal(fs.statSync(sessionFile).mode & 0o777, 0o600, "session file is private");
@@ -91,10 +99,13 @@ assert.equal(tg.target.id, reg.id, "default target is this session");
 const lst = await client.callTool({ name: "annotate_listen", arguments: { name: "smoke-listener", delivery: "poll" } });
 assert.match(lst.content[0].text, /smoke-listener/);
 assert.equal(JSON.parse(fs.readFileSync(sessionFile, "utf8")).name, "smoke-listener", "listen renames in the registry");
-const dl = await (await fetch(`${endpoint}/deliver`, { method: "POST", headers: H, body: JSON.stringify({ from: "peer0001", fromName: "other", batch: { id: 7, notes: 1, pages: 1, noteNums: [42], content: "Browser annotations · batch 7 · 1 page" } }) })).json();
+const dl = await (await fetch(`${endpoint}/deliver`, { method: "POST", headers: H, body: JSON.stringify({ from: "peer0001", fromName: "other", batch: { id: 7, notes: 1, pages: 1, noteNums: [42], content: "Browser annotations · batch 7 · 1 page\nannotate_progress(note, working, batch 7)" } }) })).json();
 assert.ok(dl.ok && dl.batch, "accepts a batch from another session");
 const pulled = await client.callTool({ name: "annotate_pull", arguments: {} });
 assert.match(pulled.content[0].text, /From a page in session "other"/, "relayed batch says where it came from");
+assert.ok(!/batch 7/.test(pulled.content[0].text) && new RegExp(`batch ${dl.batch}`).test(pulled.content[0].text), "relayed batch is renumbered for this session");
+const relayFail = await client.callTool({ name: "annotate_progress", arguments: { note: 42, status: "done" } });
+assert.match(relayFail.content[0].text, /didn't answer/, "a failed relay is reported, not swallowed");
 assert.equal((await fetch(`${endpoint}/relay`, { method: "POST", headers: H, body: JSON.stringify({ from: "peer0001", batch: 999, event: { type: "done" } }) })).status, 404, "relay for an unknown batch rejected");
 console.log("✓ registry is private, sessions list, target, listen, deliver, relay guard");
 
@@ -113,20 +124,33 @@ await assert.rejects(client.callTool({ name: "annotate_phone", arguments: {} }),
   assert.equal((await fetch(`${base}/r/`)).status, 200, "pairing page");
   const wrong = pair.code === "000000" ? "000001" : "000000";
   assert.equal((await post("/r/pair", { code: wrong })).status, 403, "wrong code rejected");
-  const ok = await (await post("/r/pair", { code: pair.code })).json();
+  const okRes = await post("/r/pair", { code: pair.code });
+  const ok = await okRes.json();
   assert.ok(ok.ok && /^javascript:/.test(ok.bookmarklet), "pairs and returns a bookmarklet");
+  assert.ok(!/[0-9a-f]{40}/.test(ok.bookmarklet), "the bookmarklet carries no token");
   assert.equal((await post("/r/pair", { code: pair.code })).status, 403, "code is single-use");
-  const dev = ok.bookmarklet.match(/t:"([0-9a-f]+)"/)[1];
-  const js = await (await fetch(`${base}/r/overlay.js`)).text();
-  assert.ok(!js.includes(dev) && !js.includes(TOKEN_HINT), "overlay script carries no token");
-  assert.equal((await fetch(`${base}/r/api/state?url=x`)).status, 403, "api needs the device token");
-  assert.equal((await fetch(`${base}/r/api/state?url=x`, { headers: { "X-Annot-Remote": dev } })).status, 200, "device token works");
-  assert.equal((await post("/r/api/deliver", { from: "x", batch: { content: "x" } }, { "X-Annot-Remote": dev })).status, 404, "peer routes closed to devices");
+  const cookie = okRes.headers.get("set-cookie") || "";
+  assert.match(cookie, /HttpOnly/i, "device cookie is HttpOnly");
+  assert.match(cookie, /SameSite=Strict/i, "device cookie is SameSite=Strict");
+  const C = cookie.split(";")[0];
+  const draw = await (await fetch(`${base}/r/draw.js`)).text();
+  assert.ok(!draw.includes(C.split("=")[1]) && !draw.includes(TOKEN_HINT), "drawing page carries no token");
+  assert.equal((await fetch(`${base}/r/pair`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{" })).status, 400, "bad json is a 400");
+  const RH = { Cookie: C, "X-Annot-Remote": "1" };
+  assert.equal((await fetch(`${base}/r/api/state?url=x`)).status, 403, "api needs the device");
+  assert.equal((await fetch(`${base}/r/api/state?url=x`, { headers: { Cookie: C } })).status, 403, "cookie alone is not enough (CSRF header)");
+  assert.equal((await fetch(`${base}/r/api/state?url=x`, { headers: RH })).status, 200, "device works");
+  assert.equal((await fetch(`${base}/r/api/state?url=x`, { headers: { ...RH, Origin: "https://evil.example" } })).status, 403, "foreign origin refused");
+  const rebound = await new Promise((resolve, reject) => http.get({ host: "127.0.0.1", port, path: "/r/api/state?url=x", headers: { ...RH, Host: "evil.example" } }, (r) => { r.resume(); resolve(r.statusCode); }).on("error", reject));
+  assert.equal(rebound, 403, "foreign Host refused (rebinding)");
+  assert.equal((await post("/r/api/deliver", { from: "x", batch: { content: "x" } }, RH)).status, 404, "peer routes closed to devices");
+  assert.equal((await fetch(`${base}/r/api/shot?u=${encodeURIComponent("http://127.0.0.1:1/")}&w=400&h=800`, { headers: RH })).status, 502, "phone renders refuse this machine");
+  assert.equal((await fetch(`${base}/r/api/shot?u=${encodeURIComponent("file:///etc/passwd")}`, { headers: RH })).status, 400, "phone renders http(s) only");
   await c2.callTool({ name: "annotate_phone", arguments: { action: "revoke" } });
-  await assert.rejects(fetch(`${base}/r/api/state?url=x`, { headers: { "X-Annot-Remote": dev } }), "revoke closes the gateway");
+  await assert.rejects(fetch(`${base}/r/api/state?url=x`, { headers: RH }), "revoke closes the gateway");
   await c2.close();
 }
-console.log("✓ phone gateway: pairing page, one-time code, device token, peer routes closed, revoke");
+console.log("✓ phone gateway: pairing, one-time code, HttpOnly device cookie, token-free bookmarklet, CSRF/origin/host checks, no local renders, revoke");
 
 // The hook finds the session by parent pid and posts a status line: watch it arrive on the SSE stream.
 const events = await fetch(`${endpoint}/events?t=${token}`);

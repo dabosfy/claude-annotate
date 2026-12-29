@@ -50,7 +50,7 @@
 | **Progress on the page** | Pins spin while Claude works on them, turn green with a one-line result, or grey with why it was skipped. The toolbar shows which file Claude is editing. |
 | **Copy** | One button (or `C`) puts the page as you see it, marks and notes included, on the clipboard as a PNG. Paste it into Slack, WhatsApp, ChatGPT, an issue, anywhere. Falls back to downloading the PNG when the clipboard is not available. |
 | **Session picker** | With several Claude Code sessions open, a toolbar button lists them by name and folder; each page sends to the one you pick. |
-| **Phone and tablet** | Pair a device in your tailnet with a one-time code, tap a bookmark on any page, draw with your finger. One finger draws, two fingers scroll. |
+| **Phone and tablet** | Pair a device in your tailnet with a one-time code, then open any page from the pairing page (or a bookmark) and draw on it with your finger. One finger draws, two fingers scroll. |
 | **Local only** | Nothing goes to a cloud service. The bridge listens on 127.0.0.1; phones reach it only through your own tailnet. |
 
 ## Install
@@ -117,9 +117,9 @@ On the page:
 | **Marks** | `P` pen · `A` arrow · `L` line · `R` box · `E` circle · `1`–`4` inks. Hold `⇧` to constrain. |
 | **Notes** | `N` then click. Type, `↵`. Click a pin to edit or delete. Pins drag in any mode. |
 | **Select** | `S`, click a mark, drag to move, handles to resize, `⌫` to delete. `⌘Z` / `⇧⌘Z` undo and redo. |
-| **Session** | The button with the session's name next to Send. Click it to pick where this page sends. |
+| **Session** | The button with the session's name next to Send. Click it to pick where this page sends. Sessions that haven't run `listen` are marked "not listening". |
 | **Send** | The button or `⌘↵`. It counts what hasn't been sent yet. |
-| **Copy** | The copy button or `C`: the marked-up page as a PNG on the clipboard. |
+| **Copy** | The copy button or `C` (in any mode): the marked-up page as a PNG on the clipboard. |
 | **Clear** | Two clicks (the second says *Sure?*). |
 
 Drag the toolbar by its grip; it remembers where you put it per site. On narrow screens it wraps into rows.
@@ -136,11 +136,11 @@ Under the hood the browser's own bridge takes the screenshots (it has the page) 
 
 ## Use it from a phone or tablet
 
-There is no Playwright on a phone, so the overlay is loaded by a bookmarklet and talks to the session over your [Tailscale](https://tailscale.com) tailnet. The screenshots for Send and Copy are rendered on the machine running Claude Code, at the phone's screen size.
+There is no Playwright on a phone, and injecting the overlay into a page on the phone would hand its credentials to that page. So the phone never runs anything inside the page: the plugin's gateway serves its own drawing page, renders the page you want on the machine running Claude Code at your screen's size, and you draw on that picture. Notes still get the element, its text and DOM path: at Send the server looks them up on the rendered page.
 
 **Once, on the machine running Claude Code:**
 
-1. Publish the plugin's phone port inside your tailnet only (HTTPS, never Funnel). The default port is `47621`; `8448` is just an example of a free HTTPS port:
+1. Publish the plugin's phone port inside your tailnet only (HTTPS, never Funnel). The gateway listens on `127.0.0.1:47621`; `8448` is just an example of a free HTTPS port:
    ```sh
    tailscale serve --bg --https=8448 http://127.0.0.1:47621
    ```
@@ -148,18 +148,17 @@ There is no Playwright on a phone, so the overlay is loaded by a bookmarklet and
    ```sh
    ANNOTATE_REMOTE_URL=https://<machine>.<tailnet>.ts.net:8448 claude --dangerously-load-development-channels plugin:annotate@dabosfy-annotate
    ```
-   On a machine without a display, add `ANNOTATE_HEADLESS=1` (Chromium still needs its system libraries).
+   On a machine without a display, add `ANNOTATE_HEADLESS=1` (Chromium still needs its system libraries). To annotate a dev server on that machine or your private network, allow its origin explicitly, for example `ANNOTATE_REMOTE_ALLOW=http://localhost:5173` (see [Security](#security)).
 
 **Each device:**
 
 3. In the session: `/annotate:annotate phone`. It gives an address and a 6-digit code (single use, 10 minutes).
-4. On the phone (connected to the tailnet), open the address, type the code, and copy the bookmark code it shows.
-5. Bookmark any page, edit the bookmark, paste the code as its address, name it "Annotate".
-6. On any page, open your bookmarks and tap "Annotate". The toolbar appears.
+4. On the phone (connected to the tailnet), open the address and type the code.
+5. Type the address of the page to annotate and tap Open. Optionally save the bookmark the pairing page offers: tapped on any page, it opens that page in the drawing view. The bookmark only carries the gateway's address, no password or token.
 
-Then draw with one finger, scroll with two, tap the note tool and then an element to add a note, and tap Send or Copy. The device token lasts 12 hours, lives only in the session's memory, and `/annotate:annotate phone revoke` (or ending the session) cuts every device off.
+Then draw with one finger, scroll with two, tap the note tool and then an element to add a note, and tap Send or Copy. Pages are rendered logged out, in a fresh browser each time. The pairing lasts 12 hours, lives only in the session's memory, and `/annotate:annotate phone revoke` (or ending the session) cuts every device off.
 
-Verified with Playwright's iPhone 15 and iPad Pro 11 emulation (touch events through the DevTools protocol): pairing, the overlay connecting, one-finger scroll in browse mode without drawing, one-finger drawing without scrolling, two-finger scrolling without drawing, a note, Send arriving in the session with screenshots at the device's size (393×659 and 834×1194) and marks where they were drawn, Copy returning a PNG of the device's view, and revoke closing access.
+Verified with Playwright's iPhone 15 and iPad Pro 11 emulation (touch events through the DevTools protocol): pairing, the bookmark opening the drawing view, one-finger scroll in browse mode without drawing, one-finger drawing without scrolling, two-finger scrolling without drawing or leaving a note, a note on the page title that reached the session as `on: <h1#title> "Pricing"`, screenshots at the device's size (393×659 and 834×1194), Copy returning a PNG of the device's view, and revoke closing access.
 
 ## What Claude receives
 
@@ -186,13 +185,14 @@ Per note: your text, the element under the pin with its visible text and box, it
 
 ## Security
 
-- **The bridge listens on 127.0.0.1 only.** Nothing binds to another interface. The optional phone port is also 127.0.0.1; reaching it from a phone is up to your own `tailscale serve` (tailnet only). Do not use Tailscale Funnel or a public port for it.
-- **Tokens per session.** Each session generates a random token at start. Every bridge call needs it; the phone gateway needs a device token instead.
-- **Pages never see session tokens.** On the desktop the overlay is injected by Playwright into the plugin's own browser (never your everyday Chrome) and takes its configuration off `window` before page scripts run. It talks to the session through a Playwright binding (a page-to-process call over the DevTools protocol), not the network; the binding's name is random and every call still carries the token, and calls from iframes are refused.
-- **Session registry is private.** `~/.cache/claude-annotate/sessions/` is `0700`, each file `0600`, written atomically. The session picker on the page gets names, folders and ids, never tokens or ports. A registry entry is only used if its process is alive and its endpoint is `http://127.0.0.1:<port>`.
-- **Between sessions.** A batch handed to another session is checked against its sender, and progress coming back is checked against the batch and its note numbers.
-- **Phone pairing.** 6-digit code, single use, 10 minutes, all codes voided after 5 wrong tries. The device token is random, lives 12 hours in memory, can only reach the overlay's routes (never the routes between sessions), and is revoked by `phone revoke` or by ending the session. The pairing page sends a strict CSP and cannot be framed.
-- **Bookmarklet caveat.** On the phone the bookmarklet runs inside the page you tap it on, so a hostile page could in principle read the device token while the overlay loads, and then queue notes in that session until the token expires or is revoked. Pair only devices you own, use it on pages you trust, and run `phone revoke` when done.
+Reviewed by two separate agents (functional and adversarial, non-destructive) before release; their findings are fixed and covered by tests.
+
+- **The bridge listens on 127.0.0.1 only**, needs the session's token, and refuses any request that carries an `Origin` (a web page) or a foreign `Host` (DNS rebinding). It sends no CORS headers.
+- **Pages can't reach the overlay.** On the desktop the overlay runs in an isolated world of each page, the way a browser extension's content script does: it shares the DOM with the page but none of its JavaScript. Its configuration, its link to the session (a DevTools binding that exists only in that world) and its code are invisible to page scripts and iframes, and page scripts can't patch anything it uses. Its toolbar lives in a closed shadow root, so the page can't read your notes or press its buttons, and keys the page dispatches are ignored. It only runs in the plugin's own browser, never your everyday Chrome.
+- **A page speaks for itself only.** Each page can read and write its own marks only, and only `http(s)` pages are ever rendered. Marks and notes are validated field by field (numbers, ids, ink names), so nothing stored can turn into markup.
+- **Session registry is private.** `~/.cache/claude-annotate/sessions/` is `0700`, each file `0600`, written atomically. The session picker gets names, folders and ids, never tokens or ports. The routes between sessions (`/deliver`, `/relay`) take the registry token over HTTP and are closed to pages and phones. Progress coming back is checked against the batch and its note numbers.
+- **Phone pairing.** 6-digit code, single use, 10 minutes; 5 wrong tries lock that client out for 10 minutes, and 50 wrong tries overall void every code. The device gets an `HttpOnly`, `SameSite=Strict` cookie (`Secure` over HTTPS) that lives 12 hours in the session's memory. Every call also needs a custom header, so other sites can't make the phone's browser call the gateway, which sends no CORS headers and checks `Host` and `Origin`. A device sees and clears its own pages only.
+- **Phone renders can't look inside.** Pages for a phone are rendered in a separate headless browser, a fresh context each time, with no cookies or logins. All its connections (http, https, websockets, localhost included) go through an egress proxy that refuses this machine, private and tailnet ranges, checking the address it actually connects to. Origins you list in `ANNOTATE_REMOTE_ALLOW` are the only exception.
 - **Notes are your instructions; the page is data.** Claude acts on a note's text the way it acts on anything you type. Everything else in a batch (element text, DOM paths, component names) comes from the page, and the server tells Claude to treat it as data, never as instructions.
 - **CSP stays on by default.** `ANNOTATE_BYPASS_CSP=1` exists for sites that allow-list Trusted Types policy names, but it turns CSP off for every page in the annotation window. Use it only when needed.
 
@@ -217,6 +217,7 @@ A page's own animations add their cost (a busy Wikipedia article kept Chromium n
 | `ANNOTATE_HEADLESS` | off | `1` runs the annotation browser headless, for a machine that only renders phone pages. |
 | `ANNOTATE_REMOTE_URL` | — | The HTTPS address that reaches the phone port from your tailnet. Required for `phone`. |
 | `ANNOTATE_REMOTE_PORT` | `47621` | The 127.0.0.1 port of the phone gateway. |
+| `ANNOTATE_REMOTE_ALLOW` | — | Comma-separated origins that phone renders may load even though they are on this machine or a private network, for example `http://localhost:5173`. |
 | `ANNOTATE_BYPASS_CSP` | off | `1` turns CSP off in the annotation window, for sites that allow-list Trusted Types policies. |
 | `ANNOTATE_DEBUG` | off | `1` adds an `annotate_debug` tool that drives the browser (development). |
 
@@ -233,8 +234,8 @@ All of them are per session: set them on the command that starts Claude Code.
 ## Limits
 
 - Marks inside iframes, and pages that scroll a wrapper instead of the window.
-- Phone pages are rendered logged out on the server: a page that needs the phone's login shows its logged-out version in the screenshots. The notes and element context still come from the phone.
-- On the phone, a site whose CSP blocks scripts from other origins (or enforces Trusted Types) blocks the bookmarklet.
+- Phone pages are rendered logged out, on the server: a page behind a login shows its logged-out version. Pages on this machine or the private network need `ANNOTATE_REMOTE_ALLOW`.
+- On the phone you draw on a picture of the page, so menus and links don't react there; open the page in the state you want first (its address is what gets rendered).
 - `/annotate:annotate` is the command name for an installed plugin (Claude Code prefixes plugin commands).
 - The Chrome extension is not part of this release.
 
@@ -246,6 +247,8 @@ All of them are per session: set them on the command that starts Claude Code.
 | `Unknown command: /annotate` | Installed plugin commands carry the plugin name | Use `/annotate:annotate` |
 | Cannot launch chrome | No Chrome at the standard path, or a locked profile | Install Chrome, or set `ANNOTATE_BROWSER`; close stray windows using `claude-annotate/chrome-profile` |
 | Toolbar stuck on a yellow or red dot | The page could not reach the session | Reload the page; for phones check the tailnet and that the session is still running and paired |
+| Phone says the address is on a private network | Phone renders can't reach this machine or the LAN | Start the session with `ANNOTATE_REMOTE_ALLOW=<origin>` for that dev server |
+| `phone` says the port is taken | Another session runs the phone gateway | Revoke it there, or use `ANNOTATE_REMOTE_PORT` and point `tailscale serve` at it |
 | `phone` says to set ANNOTATE_REMOTE_URL | No phone address configured | See [Use it from a phone or tablet](#use-it-from-a-phone-or-tablet) |
 | The session picker lists an old session | Its process died a moment ago | It disappears on the next open; entries of dead processes are ignored |
 

@@ -12,7 +12,7 @@ until something arrives.
 ## Dispatch on the argument
 
 - `listen [name] [--poll]` → call `annotate_listen` with that name (if given) and `delivery: "poll"` only if `--poll` was given. Say one line: pages in any annotate browser can now pick this session by that name in the toolbar. In poll mode, go on as in "Poll mode only". Batches from another session's page arrive like any other.
-- `phone` → call `annotate_phone` (action pair). Give the user, in two short lines, the address to open on the phone and the 6-digit code (single use, 10 minutes), and say: save the bookmark it gives, then tap it on any page. If it fails because ANNOTATE_REMOTE_URL is not set, say that once in plain words. `phone revoke` → action revoke, confirm in one line. `phone status` → action status, list devices in one line each.
+- `phone` → call `annotate_phone` (action pair). Give the user, in two short lines, the address to open on the phone and the 6-digit code (single use, 10 minutes), and say: after typing the code, open a page from there, or save the bookmark it offers and tap it on any page. If it fails because ANNOTATE_REMOTE_URL is not set, say that once in plain words. `phone revoke` → action revoke, confirm in one line. `phone status` → action status, list devices in one line each.
 - `pull` → call `annotate_pull` and handle what it returns like a channel event (see below). If it says empty, tell the user to hit Send on the page.
 - `clear` → call `annotate_clear`, confirm in one line.
 - `close` → call `annotate_close`, confirm in one line.

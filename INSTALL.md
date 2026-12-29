@@ -6,9 +6,9 @@ You are setting up the **annotate** Claude Code plugin for the person you work f
 
 - Claude Code 2.1.288 or later: `claude --version`
 - Node 20 or later: `node --version`
-- Google Chrome installed at the usual place (`/Applications/Google Chrome.app` on macOS). Edge works with `ANNOTATE_BROWSER=msedge`.
+- Google Chrome installed at the usual place (`/Applications/Google Chrome.app` on macOS, `/opt/google/chrome` on Linux). Edge works with `ANNOTATE_BROWSER=msedge`. On Linux without Chrome, `npx playwright-core install chromium` and `ANNOTATE_BROWSER=chromium`; on a machine without a display, also `ANNOTATE_HEADLESS=1`.
 
-No Playwright browser download is needed. The plugin drives the installed Chrome with its own profile.
+With Chrome installed no browser download is needed: the plugin drives it with its own profile.
 
 ## 2. Add the marketplace and install the plugin
 

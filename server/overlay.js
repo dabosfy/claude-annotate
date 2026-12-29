@@ -1,7 +1,9 @@
 /* Annotate — in-page overlay.
  *
- * Injected into every page of the annotation browser before the page's own scripts
- * run (window.__CLAUDE_ANNOTATE__ carries endpoint + token). Everything lives in a
+ * Injected into every page of the annotation browser before the page's own scripts run, in an
+ * isolated world (the way a browser extension's content script runs): it shares the DOM with the
+ * page but not its JavaScript, so page scripts can't see the config, the bridge or this code.
+ * On a phone it runs in the gateway's own drawing page instead. Everything lives in a
  * Shadow DOM on a host appended to <html>, so the page's CSS never touches it and ours
  * never leaks out. Document coordinates everywhere, so marks stay put while scrolling.
  *
@@ -11,20 +13,20 @@
  */
 (() => {
   if (window.top !== window) return; // never inside iframes
-  const CFG = window.__CLAUDE_ANNOTATE__;
-  try { delete window.__CLAUDE_ANNOTATE__; } catch { window.__CLAUDE_ANNOTATE__ = undefined; } // the token never stays on the page
+  // __CA_CFG is a local of the script that wraps this file (server/index.mjs), never a window property.
+  const CFG = typeof __CA_CFG !== "undefined" ? __CA_CFG : null; // eslint-disable-line no-undef
   if (!CFG || window.__claudeAnnotate) return;
-  const F = window.fetch.bind(window), ES = window.EventSource; // taken before page scripts can patch them
-  // The server's CDP binding: the transport on any site (no network request, so no CSP or local
-  // network access check). Taken off window like the token; calls still carry the token.
+  const F = window.fetch.bind(window);
+  // The server's devtools binding, present only in this isolated world: the transport on any site
+  // (no network request, so no CSP or local network access check, and nothing the page can reach).
   const BRIDGE = CFG.binding && typeof window[CFG.binding] === "function" ? window[CFG.binding] : null;
-  if (CFG.binding) { try { delete window[CFG.binding]; } catch { /* non-configurable: harmless, it needs the token */ } }
+  if (CFG.binding) { try { delete window[CFG.binding]; } catch { /* only this world sees it */ } }
   // Sites that enforce Trusted Types reject plain strings in innerHTML. Our markup is built from
   // escaped values, so a pass-through policy is enough. A site that allow-lists policy names
   // blocks this one; then innerHTML throws there and the overlay cannot draw on that site.
   const TT = (() => { try { return window.trustedTypes && window.trustedTypes.createPolicy("claude-annotate", { createHTML: (x) => x }); } catch { return null; } })();
   const th = (x) => (TT ? TT.createHTML(x) : x);
-  const RENDER_ONLY = !!CFG.renderOnly || !!window.__CLAUDE_ANNOTATE_RENDER_ONLY__;
+  const RENDER_ONLY = !!CFG.renderOnly;
 
   // ---------------------------------------------------------------------------
   // Constants
@@ -66,7 +68,8 @@
   const api = { ready: false };
   window.__claudeAnnotate = api;
 
-  const pageUrl = () => location.href;
+  // On the phone the overlay lives on the gateway's drawing page; the page it annotates comes from the config.
+  const pageUrl = () => CFG.page || location.href;
   let shapes = []; // { id, type, color, ...geometry, ctx, batch }
   let notes = []; // { id, n, x, y, color, text, status, ctx, batch, result }
   let tool = "pen";
@@ -87,28 +90,29 @@
   // ---------------------------------------------------------------------------
   // Transport
   // ---------------------------------------------------------------------------
-  const H = { "Content-Type": "application/json", "X-Annot-Token": CFG.token };
-  // Phone or tablet (bookmarklet): no Playwright, the bridge is reached over the tailnet with a
-  // device token, and the server renders screenshots at this screen's size.
-  const REMOTE = CFG.remote || null;
+  // Phone or tablet: the gateway's drawing page, same origin as /r/api. The device's cookie
+  // (HttpOnly) authenticates; the header makes any cross-origin call need a preflight nobody answers.
+  const REMOTE = !!CFG.remote;
   const view = () => ({ w: innerWidth, h: innerHeight, x: scrollX, y: scrollY });
   const remoteReq = async (method, p, body, raw = false) => {
-    const r = await F(`${REMOTE}/r/api${p}`, { method, headers: { "Content-Type": "application/json", "X-Annot-Remote": CFG.token }, body: body ? JSON.stringify({ ...body, view: view() }) : undefined, cache: "no-store" });
+    const r = await F(`/r/api${p}`, { method, credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Annot-Remote": "1" }, body: body ? JSON.stringify({ ...body, view: view() }) : undefined, cache: "no-store" });
     if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || r.statusText); }
     return raw ? r : r.json();
   };
-  const call = async (method, p, body) => {
-    const r = await BRIDGE({ token: CFG.token, method, path: p, body });
-    if (!r || r.code >= 400) throw new Error((r && r.body && r.body.error) || `error ${r ? r.code : "?"}`);
-    return r;
-  };
+  // Desktop: the binding takes a string; the server answers through CFG.deliver, a function only
+  // this world has, matched by a call id the page never sees.
+  const pending = Object.create(null);
+  let callSeq = 0;
+  if (BRIDGE && CFG.deliver) window[CFG.deliver] = (id, r) => { const f = pending[id]; if (f) { delete pending[id]; f(r); } };
+  const call = (method, p, body) => new Promise((resolve, reject) => {
+    const id = `${++callSeq}`;
+    pending[id] = (r) => (!r || r.code >= 400 ? reject(new Error((r && r.body && r.body.error) || `error ${r ? r.code : "?"}`)) : resolve(r));
+    try { BRIDGE(JSON.stringify({ id, method, path: p, body })); } catch (e) { delete pending[id]; reject(e); }
+  });
   const req = async (method, p, body) => {
     if (BRIDGE) return (await call(method, p, body)).body;
     if (REMOTE) return remoteReq(method, p, body);
-    const r = await F(CFG.endpoint + p, { method, headers: H, body: body ? JSON.stringify(body) : undefined });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || r.statusText);
-    return j;
+    throw new Error("no link to the session");
   };
   let saveTimer = null;
   const save = () => {
@@ -342,7 +346,8 @@ svg.ink g.draft { opacity: .9; }
     if (host) return;
     host = document.createElement("claude-annotate");
     host.setAttribute("data-claude-annotate", "");
-    root = host.attachShadow({ mode: "open" });
+    root = host.attachShadow({ mode: "closed" }); // closed: page scripts can't read notes or press our buttons
+    if (CFG.debug) api.root = root; // annotate_debug only, and only in this world
     // A constructed stylesheet is not inline CSS, so a strict style-src on the page doesn't block it.
     try {
       const sheet = new CSSStyleSheet();
@@ -451,7 +456,23 @@ svg.ink g.draft { opacity: .9; }
     if (dt) s += `[data-testid=${dt}]`;
     return s;
   }
+  // React keeps its fibers in properties of the DOM nodes, which only the page's own world can see.
+  // A small probe in the page's world (server/index.mjs, REACT_PROBE) answers a DOM event with the
+  // result in an attribute. What it says is page data, like the rest of the element context.
   function reactInfo(e) {
+    if (CFG.react && e) {
+      try {
+        e.dispatchEvent(new CustomEvent(CFG.react.evt));
+        const v = e.getAttribute(CFG.react.attr);
+        e.removeAttribute(CFG.react.attr);
+        if (v) { const j = JSON.parse(v); return { components: Array.isArray(j.components) ? j.components.slice(0, 5).map(String) : [], source: j.source ? String(j.source) : null }; }
+      } catch { /* not react */ }
+      return { components: [], source: null };
+    }
+    return reactInfoHere(e);
+  }
+  // <react-probe> (also run in the page's own world by server/index.mjs)
+  function reactInfoHere(e) {
     const out = { components: [], source: null };
     try {
       let node = e, fiber = null;
@@ -500,6 +521,8 @@ svg.ink g.draft { opacity: .9; }
     try { p = new URL(p).pathname; } catch { return p; } // Vite: drop origin and ?t=
     return p.startsWith("/@fs/") ? p.slice(4) : p.replace(/^\//, ""); // /@fs/abs → /abs, /src/x.tsx → src/x.tsx
   }
+  // </react-probe>
+
 
   function describe(e) {
     if (!e || e === document.body || e === document.documentElement) return null;
@@ -663,7 +686,7 @@ svg.ink g.draft { opacity: .9; }
       const p = el("div", `pin ${n.status || "draft"}`);
       p.dataset.id = n.id;
       p.style.cssText = `left:${n.x}px;top:${n.y}px;--ink:${inkDef.hex};--ink-dark:${inkDef.dark};--ink-soft:${inkDef.hex}55`;
-      p.innerHTML = th(`<span class="ring"></span><button class="dot" type="button" aria-label="Note ${n.n}"><span class="n">${n.n}</span>${svgIcon("check", 15)}</button><span class="tag" title="${esc(n.text)}">${tagHtml(n)}</span>`);
+      p.innerHTML = th(`<span class="ring"></span><button class="dot" type="button" aria-label="Note ${esc(n.n)}"><span class="n">${esc(n.n)}</span>${svgIcon("check", 15)}</button><span class="tag" title="${esc(n.text)}">${tagHtml(n)}</span>`);
       pinsLayer.appendChild(p);
     }
     if (keep) pinsLayer.appendChild(keep);
@@ -766,7 +789,15 @@ svg.ink g.draft { opacity: .9; }
   // ---------------------------------------------------------------------------
   function snapshot() { return JSON.stringify({ shapes, notes }); }
   function pushUndo() { undo.push(snapshot()); if (undo.length > 60) undo.shift(); redo.length = 0; renderToolbar(); }
-  function restore(json) { const s = JSON.parse(json); shapes = s.shapes; notes = s.notes; selected = null; renderInk(); renderPins(); save(); renderToolbar(); }
+  // Undo and redo move marks, never their sent state: what went out stays out (no resend).
+  function restore(json) {
+    const s = JSON.parse(json);
+    const sentN = new Map(notes.filter((n) => n.batch).map((n) => [n.id, n]));
+    const sentS = new Map(shapes.filter((k) => k.batch).map((k) => [k.id, k]));
+    for (const n of s.notes) { const c = sentN.get(n.id); if (c) { n.batch = c.batch; n.status = c.status; n.result = c.result; } }
+    for (const k of s.shapes) { const c = sentS.get(k.id); if (c) k.batch = c.batch; }
+    shapes = s.shapes; notes = s.notes; selected = null; renderInk(); renderPins(); save(); renderToolbar();
+  }
   function doUndo() { if (!undo.length) return; redo.push(snapshot()); restore(undo.pop()); }
   function doRedo() { if (!redo.length) return; undo.push(snapshot()); restore(redo.pop()); }
   function addShape(s) { pushUndo(); s.ctx = ctxForShape(s); shapes.push(s); renderInk(); save(); }
@@ -1020,19 +1051,19 @@ svg.ink g.draft { opacity: .9; }
       sizeDoc();
     }, 1500);
 
-    // SPA navigation: same document, new URL → reload state for the new URL
-    const fire = () => setTimeout(onUrlChange, 50);
-    for (const m of ["pushState", "replaceState"]) {
-      const orig = history[m];
-      history[m] = function (...a) { const r = orig.apply(this, a); fire(); return r; };
+    // SPA navigation: same document, new URL → reload state for the new URL. This world can't
+    // wrap the page's history.pushState, so watch the URL (cheap) plus the events that do reach us.
+    if (!CFG.page) {
+      const fire = () => setTimeout(onUrlChange, 50);
+      window.addEventListener("popstate", fire);
+      window.addEventListener("hashchange", fire);
+      setInterval(onUrlChange, 400);
     }
-    window.addEventListener("popstate", fire);
-    window.addEventListener("hashchange", fire);
   }
-  let currentUrl = location.href;
+  let currentUrl = pageUrl();
   function onUrlChange() {
-    if (location.href === currentUrl) return;
-    currentUrl = location.href;
+    if (pageUrl() === currentUrl) return;
+    currentUrl = pageUrl();
     closePopover();
     selected = null;
     hydrate();
@@ -1040,6 +1071,7 @@ svg.ink g.draft { opacity: .9; }
 
   // Touch: one finger draws, two fingers scroll the page (and cancel the stroke the first finger began).
   const touches = new Map(); // pointerId -> [clientX, clientY]
+  let noteTap = null; // a finger down with the note tool: the note is placed when it lifts
   let pan = null; // { x, y } midpoint of the two fingers
   const mid = () => { const v = [...touches.values()]; return { x: (v[0][0] + v[1][0]) / 2, y: (v[0][1] + v[1][1]) / 2 }; };
   function onDown(e) {
@@ -1047,6 +1079,7 @@ svg.ink g.draft { opacity: .9; }
       touches.set(e.pointerId, [e.clientX, e.clientY]);
       if (touches.size >= 2) {
         e.preventDefault();
+        noteTap = null;
         if (draft) { draft = null; renderDraft(); }
         if (drag && drag.kind === "shape") { translateShape(drag.s, drag.orig, 0, 0); renderShape(drag.s); drag = null; }
         if (touches.size === 2) pan = mid();
@@ -1056,7 +1089,11 @@ svg.ink g.draft { opacity: .9; }
     if (mode !== "draw" || e.button !== 0) return;
     if (!popover.classList.contains("hidden")) { commitPopover(); }
     const [x, y] = toDoc(e);
-    if (tool === "note") { e.preventDefault(); createNote(x, y); return; }
+    if (tool === "note") {
+      e.preventDefault();
+      if (e.pointerType === "touch") { noteTap = { id: e.pointerId, x, y }; return; } // on lift: a second finger turns it into a scroll
+      createNote(x, y); return;
+    }
     if (tool === "select") {
       const g = e.composedPath().find((n) => n instanceof Element && n.classList && n.classList.contains("shape"));
       selected = g ? g.dataset.id : null;
@@ -1110,6 +1147,7 @@ svg.ink g.draft { opacity: .9; }
   function onUp(e) {
     if (e && e.pointerType === "touch") {
       touches.delete(e.pointerId);
+      if (noteTap && noteTap.id === e.pointerId) { const t = noteTap; noteTap = null; if (!pan) createNote(t.x, t.y); return; }
       if (pan) { if (touches.size < 2) pan = null; if (draft) { draft = null; renderDraft(); } return; } // the rest of a pan never becomes a stroke
     }
     if (drag && drag.kind === "shape") {
@@ -1127,9 +1165,9 @@ svg.ink g.draft { opacity: .9; }
     if (ok) addShape(d); else renderDraft();
   }
   function onKey(e) {
-    if (RENDER_ONLY) return;
+    if (RENDER_ONLY || !e.isTrusted) return; // the page can dispatch keys; only the person's count
     const target = e.composedPath()[0];
-    const inOurs = host && (target === host || host.shadowRoot.contains(target));
+    const inOurs = host && (target === host || root.contains(target));
     const editing = target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
     if (editing && !inOurs) return; // the page's own inputs
     if (inOurs && editing) return; // our textarea handles itself
@@ -1140,10 +1178,10 @@ svg.ink g.draft { opacity: .9; }
     const k = e.key.toLowerCase();
     if (e.key === "Escape" && menu && !menu.classList.contains("hidden")) { closeMenu(); return; }
     if (e.key === "Escape") { if (clearArmed) disarmClear(); else if (mode === "draw") setMode("browse"); return; } // never steals the page's own Escape
-    if (mode === "browse" && !(k in KEYS) && k !== "v") return;
+    if (mode === "browse" && !(k in KEYS) && k !== "v" && k !== "c") return;
     if (k === "v") { setMode(mode === "draw" ? "browse" : "draw"); return; }
     if (k in KEYS) { setTool(KEYS[k]); return; }
-    if (k === "c" && mode === "draw") { e.preventDefault(); copyImage(); return; }
+    if (k === "c") { e.preventDefault(); copyImage(); return; }
     if (/^[1-4]$/.test(k)) { ink = INKS[Number(k) - 1]; applyInk(); renderToolbar(); return; }
     if ((e.key === "Backspace" || e.key === "Delete") && selected) { e.preventDefault(); deleteSelected(); }
   }
@@ -1160,8 +1198,10 @@ svg.ink g.draft { opacity: .9; }
     try { await req("PUT", "/state", { url: pageUrl(), shapes, notes }); } catch { /* fallthrough */ }
     try {
       const r = await req("POST", "/send", { url: pageUrl() });
-      for (const n of notes) if (!n.batch) { n.batch = r.batch; n.status = "pending"; }
-      for (const s of shapes) if (!s.batch) s.batch = r.batch;
+      // Only what the server put in the batch: a note opened while it was building is still unsent.
+      const sent = new Set(r.ids || []);
+      for (const n of notes) if (!n.batch && sent.has(n.id)) { n.batch = r.batch; n.status = "pending"; }
+      for (const s of shapes) if (!s.batch && sent.has(s.id)) s.batch = r.batch;
       totals = r.totals || totals;
       phase = "sent";
       renderPins();
@@ -1169,7 +1209,9 @@ svg.ink g.draft { opacity: .9; }
       wigglePins();
       rim.classList.remove("flash"); void rim.offsetWidth; rim.classList.add("flash");
       const where = r.pages > 1 ? ` across ${r.pages} pages` : "";
-      toast(`Sent ${r.notes} note${r.notes === 1 ? "" : "s"}${where} to ${r.to || "Claude"}. The pins update as Claude works.`, "ok");
+      const what = [r.notes ? `${r.notes} note${r.notes === 1 ? "" : "s"}` : "", r.marks ? `${r.marks} mark${r.marks === 1 ? "" : "s"}` : ""].filter(Boolean).join(" and ") || "it";
+      const heard = r.listening === false ? ` That session isn't listening: if nothing happens there, type /annotate:annotate pull in it.` : " The pins update as Claude works.";
+      toast(`Sent ${what}${where} to ${r.to || "Claude"}.${heard}`, "ok");
       // The server cannot tell whether the channel is on. If nothing comes back, say what to do.
       clearTimeout(quietTimer);
       quietTimer = setTimeout(() => { if (phase === "sent") toast("Nothing from Claude yet? In the session, type /annotate:annotate pull."); }, 20000);
@@ -1196,9 +1238,7 @@ svg.ink g.draft { opacity: .9; }
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
         return new Blob([bytes], { type: "image/png" });
       }
-      const r = await F(CFG.endpoint + "/copy", { method: "POST", headers: H, body: JSON.stringify({ url: pageUrl() }) });
-      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || r.statusText); }
-      return r.blob();
+      throw new Error("no link to the session");
     })();
     try {
       if (!navigator.clipboard || !window.ClipboardItem) throw new Error("no clipboard");
@@ -1227,7 +1267,7 @@ svg.ink g.draft { opacity: .9; }
     if (!menu.classList.contains("hidden")) return closeMenu();
     let list;
     try { list = await req("GET", "/sessions"); } catch (e) { return toast(`Couldn't list sessions: ${e.message}`); }
-    const items = list.sessions.map((x) => `<button type="button" data-sid="${esc(x.id)}" class="${x.id === target.id ? "on" : ""}" role="menuitemradio" aria-checked="${x.id === target.id}"><span class="ck">${x.id === target.id ? svgIcon("check", 14) : ""}</span><span class="nm">${esc(x.name)}${x.self ? " · this browser" : ""}</span><span class="cw">${esc(x.cwd || "")}</span></button>`).join("");
+    const items = list.sessions.map((x) => `<button type="button" data-sid="${esc(x.id)}" class="${x.id === target.id ? "on" : ""}" role="menuitemradio" aria-checked="${x.id === target.id}"><span class="ck">${x.id === target.id ? svgIcon("check", 14) : ""}</span><span class="nm">${esc(x.name)}${x.self ? " · this browser" : x.listening ? "" : " · not listening"}</span><span class="cw">${esc(x.cwd || "")}</span></button>`).join("");
     menu.innerHTML = th(`<div class="mh">Send this page to</div>${items}`);
     const r = bar.getBoundingClientRect();
     menu.style.left = `${clamp(r.right - 340, 12, innerWidth - 240)}px`;
@@ -1286,14 +1326,7 @@ svg.ink g.draft { opacity: .9; }
   }
   function connectSse() {
     setLink("connecting");
-    if (BRIDGE || REMOTE) return pollEvents();
-    sse = new ES(`${CFG.endpoint}/events?t=${CFG.token}`);
-    sse.onopen = () => setLink("on");
-    sse.onerror = () => setLink("off");
-    sse.onmessage = (ev) => {
-      let m; try { m = JSON.parse(ev.data); } catch { return; }
-      onEvent(m);
-    };
+    return pollEvents();
   }
   // Binding transport: a long poll (the server holds each call up to 25 s) instead of an EventSource.
   async function pollEvents() {
@@ -1315,7 +1348,7 @@ svg.ink g.draft { opacity: .9; }
     switch (m.type) {
       case "hello": setLink("on"); if (m.totals) { totals = m.totals; renderToolbar(); } break;
       case "progress": {
-        const n = notes.find((k) => k.n === m.n);
+        const n = notes.find((k) => k.n === m.n && (!m.batch || k.batch === m.batch));
         if (n) { n.status = m.status; if (m.message) n.result = m.message; updatePin(n); }
         tick(m.status === "working" ? `working on note ${m.n}` : m.status === "done" ? `note ${m.n} done${m.message ? " · " + m.message : ""}` : `note ${m.n} skipped${m.message ? " · " + m.message : ""}`);
         if (m.status === "done") { const d = pinsLayer.querySelector(`.pin[data-id="${n ? n.id : ""}"] .dot`); if (d) d.classList.add("wiggle"); }
@@ -1326,13 +1359,14 @@ svg.ink g.draft { opacity: .9; }
       case "sent": if (!draft && !popNote && !drag) hydrate(); break; // another tab sent; don't clobber work in progress
       case "done":
         for (const n of notes) if (n.batch && (!m.batch || n.batch === m.batch) && (n.status === "pending" || n.status === "working")) { n.status = "done"; updatePin(n); }
-        phase = "done";
-        totals.open = 0;
         renderToolbar();
+        // Another batch may still be open: ask the server instead of assuming all done.
+        req("GET", `/state?url=${encodeURIComponent(pageUrl())}`).then((r) => { totals = r.totals || totals; phase = totals.open > 0 ? "sent" : "done"; renderToolbar(); }).catch(() => {});
         toast(m.summary ? `Done. ${m.summary}` : "Done.", "ok");
         wigglePins(70);
         break;
       case "clear":
+        if (Array.isArray(m.urls) && !m.urls.includes(pageUrl())) { hydrate(); break; } // a phone cleared its own pages only
         shapes = []; notes = []; selected = null; phase = "idle"; undo.length = 0; redo.length = 0;
         totals = { notes: 0, shapes: 0, pages: 0, unsent: 0, open: 0, batches: 0 };
         closePopover(); renderInk(); renderPins(); renderToolbar();
@@ -1343,6 +1377,16 @@ svg.ink g.draft { opacity: .9; }
   // ---------------------------------------------------------------------------
   // Public hooks for the server
   // ---------------------------------------------------------------------------
+  // Phone pages are drawn on a picture; at Send the server renders the real page and asks here
+  // what is under each mark. Scrolls to each one, since hit testing only sees the viewport.
+  api.contextFor = () => {
+    const sx = scrollX, sy = scrollY, out = { notes: {}, shapes: {} };
+    const at = (x, y, fn) => { window.scrollTo(0, Math.max(0, y - innerHeight / 2)); return fn(); };
+    for (const n of notes) out.notes[n.id] = at(n.x, n.y, () => ctxAtPoint(n.x, n.y));
+    for (const k of shapes) { const b = bbox(k); out.shapes[k.id] = at(b.x, b.y + b.h / 2, () => ctxForShape(k)); }
+    window.scrollTo(sx, sy);
+    return out;
+  };
   api.capture = (on) => { if (!host) return; host.classList.toggle("capturing", !!on); if (on) { selected = null; renderSelection(); } };
 
   // ---------------------------------------------------------------------------
