@@ -55,11 +55,13 @@ If nothing arrives in the session within a few seconds, type `/annotate:annotate
 
 ## 5. Optional: use it remotely
 
-Only when the session runs on another machine (a server) and the person draws from a phone, tablet or another computer in the same tailnet. Ask the person before publishing any port.
+Only when the session runs on another machine (a server) and the person draws from a phone, tablet or another computer. Ask the person before publishing any port or starting a tunnel; pick one of:
 
-1. The gateway listens on `127.0.0.1:47621`. Publish it inside the tailnet only, over HTTPS, never Funnel, for example `tailscale serve --bg --https=8448 http://127.0.0.1:47621`.
-2. Start the session with `ANNOTATE_REMOTE_URL=https://<machine>.<tailnet>.ts.net:8448` (plus `ANNOTATE_BROWSER=chromium` and `ANNOTATE_HEADLESS=1` on a server without Chrome or a display).
-3. In the session: `/annotate:annotate remote`. It shows an address and a single-use code to type on the device. `remote status` lists devices; `remote revoke` cuts them all off. The old name `phone` still works.
+- **Local + Tailscale** (recommended): `tailscale serve --bg --https=8448 http://127.0.0.1:47621` (tailnet only, never Funnel), then `/annotate:annotate remote --bind local --url https://<machine>.<tailnet>.ts.net:8448`.
+- **Local + a tunnel**: a tunnel that forwards HTTPS to `http://127.0.0.1:47621`, then `/annotate:annotate remote --bind local --url https://<tunnel address>`.
+- **LAN**: `/annotate:annotate remote --bind <this machine's LAN IP>`. HTTPS with a self-signed certificate the plugin makes; tell the person to check the fingerprint it shows when the browser warns. `--bind lan` (every interface) only if they ask for it.
+
+The choice is remembered in `~/.config/claude-annotate/config.json`. The command shows an address and a single-use code to type on the device; the device then adds the Annotate bookmark and taps it on any page. `remote status` lists devices; `remote revoke` cuts them all off. The old name `phone` still works.
 
 See "Use it remotely" in the README for details and the security model.
 

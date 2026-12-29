@@ -8,7 +8,7 @@
     {
       "name": "annotate",
       "displayName": "Claude Annotate (Dabosfy fork)",
-      "description": "/annotate:annotate <url> opens any page with drawing and note tools; /annotate:annotate remote pairs another device in your tailnet (phone, tablet or computer). Send pushes screenshots, notes and element context into the session the page points at; Copy puts an image on the clipboard.",
+      "description": "/annotate:annotate <url> opens any page with drawing and note tools; /annotate:annotate remote pairs another device (phone, tablet or computer) through Tailscale, a tunnel or your LAN; the toolbar then runs in the real page in that device's browser. Send pushes screenshots, notes and element context into the session the page points at; Copy puts an image on the clipboard.",
       "source": "./"
     }
   ]
