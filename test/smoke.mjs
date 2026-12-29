@@ -163,7 +163,7 @@ await assert.rejects(client.callTool({ name: "annotate_phone", arguments: {} }),
   const net = await import("node:net");
   const privateIp = new Function("net", `${src.slice(a, b)}; return privateIp;`)(net.default);
   for (const ip of ["8.8.8.8", "93.184.215.14", "1.1.1.1", "2606:4700::1111"]) assert.equal(privateIp(ip), false, `${ip} is public`);
-  for (const ip of ["127.0.0.1", "10.1.2.3", "100.64.0.1", "169.254.169.254", "192.168.1.1", "::1", "::ffff:7f00:1", "::ffff:127.0.0.1", "0:0:0:0:0:ffff:7f00:1", "::ffff:0:7f00:1", "::ffff:0:127.0.0.1", "::7f00:1", "64:ff9b::7f00:1", "2002:7f00:1::", "fd7a:115c:a1e0::1", "fe80::1%eth0"]) assert.equal(privateIp(ip), true, `${ip} is blocked`);
+  for (const ip of ["127.0.0.1", "10.1.2.3", "100.64.0.1", "169.254.169.254", "192.168.1.1", "::1", "::ffff:7f00:1", "::ffff:127.0.0.1", "0:0:0:0:0:ffff:7f00:1", "::ffff:0:7f00:1", "::ffff:0:127.0.0.1", "0:0:0:0:ffff:0:7f00:1", "::ffff:7f00:0001", "::7f00:1", "64:ff9b::7f00:1", "2002:7f00:1::", "fd7a:115c:a1e0::1", "fe80::1%eth0"]) assert.equal(privateIp(ip), true, `${ip} is blocked`);
 }
 console.log("✓ phone gateway: pairing, one-time code, HttpOnly device cookie, token-free bookmarklet, CSRF/origin/host checks, no local renders, revoke");
 

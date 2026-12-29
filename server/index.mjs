@@ -458,10 +458,11 @@ const BLOCKED = (() => {
   return bl;
 })();
 function privateIp(ip) {
-  const v = String(ip).replace(/^\[|\]$/g, "").replace(/%.*$/, "");
+  let v = String(ip).replace(/^\[|\]$/g, "").replace(/%.*$/, "");
   const fam = net.isIP(v);
   if (!fam) return true;
   if (fam === 6) {
+    try { v = new URL(`http://[${v}]/`).hostname.replace(/^\[|\]$/g, ""); } catch { return true; } // canonical spelling first
     const m = /^(?:0{1,4}:){0,4}:?:ffff:(?:0{1,4}:)?(\d+\.\d+\.\d+\.\d+)$/i.exec(v); // dotted mapped/SIIT form
     if (m) return privateIp(m[1]);
     // hex mapped form (what new URL() produces): ::ffff:7f00:1
