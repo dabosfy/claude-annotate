@@ -928,6 +928,8 @@ svg.ink g.draft { opacity: .9; }
       bar.innerHTML = th(html);
       for (const b of bar.querySelectorAll(".inkb")) b.style.setProperty("--c", (INKS.find((i) => i.id === b.dataset.ink) || INKS[0]).hex); // CSSOM, not a style attribute
     }
+    // Rebuilding the bar (e.g. while sending) can take focus from an open note: give it back.
+    if (popNote && !popover.classList.contains("hidden")) { const ta = popover.querySelector("textarea"); if (ta && root.activeElement !== ta) ta.focus({ preventScroll: true }); }
   }
 
   // ---------------------------------------------------------------------------
@@ -1166,8 +1168,9 @@ svg.ink g.draft { opacity: .9; }
   }
   function onKey(e) {
     if (RENDER_ONLY || !e.isTrusted) return; // the page can dispatch keys; only the person's count
-    const target = e.composedPath()[0];
+    let target = e.composedPath()[0];
     const inOurs = host && (target === host || root.contains(target));
+    if (target === host) target = root.activeElement || host; // closed root: the window only sees the host, ask the root what has focus
     const editing = target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
     if (editing && !inOurs) return; // the page's own inputs
     if (inOurs && editing) return; // our textarea handles itself
@@ -1218,7 +1221,11 @@ svg.ink g.draft { opacity: .9; }
     } catch (e) {
       phase = "idle";
       renderToolbar();
-      toast(e.message === "Nothing to send yet." ? "Draw something or drop a note first." : e.message === "busy" ? "Still sending the last batch, one moment." : `Couldn't send: ${e.message}`);
+      if (/that session is gone/.test(e.message)) {
+        // The picked session closed: fall back to this one and say so, instead of a raw error.
+        req("PUT", "/target", { url: pageUrl(), target: "self" }).then((r) => { target = r.target; renderToolbar(); }).catch(() => {});
+        toast("That session closed. This page sends to this session again; pick another one if you like.");
+      } else toast(e.message === "Nothing to send yet." ? "Draw something or drop a note first." : e.message === "busy" ? "Still sending the last batch, one moment." : `Couldn't send: ${e.message}`);
     }
   }
   // Copy: one PNG of the page with the marks and notes, for pasting into any chat.
