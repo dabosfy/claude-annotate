@@ -1419,10 +1419,7 @@ svg.ink g.draft { opacity: .9; }
   }
   // Reconnect: connect again if needed, catch up on where the open batches stand, follow them again.
   // Batches the session no longer knows (it restarted, or the device was revoked) are marked lost.
-  async function reconnect(connecting) {
-    phase = "sending"; renderToolbar();
-    try {
-      if (connecting) await connecting;
+  async function catchUp() {
       const r = await site("GET", "progress");
       const known = new Map((r.batches || []).map((b) => [b.batch, b]));
       for (const id of [...local.batches].filter((b) => !local.done.has(b))) {
@@ -1437,6 +1434,12 @@ svg.ink g.draft { opacity: .9; }
       }
       linkLost = false;
       pollSeq = r.seq;
+  }
+  async function reconnect(connecting) {
+    phase = "sending"; renderToolbar();
+    try {
+      if (connecting) await connecting;
+      await catchUp();
       totals = localTotals();
       phase = openLocal() ? "sent" : "done";
       renderToolbar();
@@ -1458,14 +1461,15 @@ svg.ink g.draft { opacity: .9; }
     const connecting = connectSite();
     phase = "sending";
     renderToolbar();
-    (async () => { if (connecting) await connecting; await runRemoteSend(ns, ss); })().catch((e) => {
+    // Old batches settle first when the link was lost, so stale pins don't stay pending.
+    (async () => { if (connecting) await connecting; if (linkLost || (openLocal() && !polling)) await catchUp(); await runRemoteSend(ns, ss); })().catch((e) => {
       phase = "idle"; renderToolbar();
       toast(`Not sent: ${e.message}.`);
     });
   }
   const b64 = (blob) => (blob instanceof Blob ? new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || null); r.onerror = () => res(null); r.readAsDataURL(blob); }) : Promise.resolve(null));
   async function runRemoteSend(ns, ss) {
-    const num = await site("POST", "numbers", { count: ns.length });
+    const num = await site("POST", "numbers", { count: ns.length, after: notes.reduce((m, k) => (k.batch && k.n > m ? k.n : m), 0) });
     // The session's note numbers, before the picture, so the pins in it match the batch.
     ns.sort((a, b) => a.n - b.n).forEach((n, i) => { n.n = Number(num.first) + i; });
     renderPins();
