@@ -835,7 +835,11 @@ svg.ink g.draft { opacity: .9; }
   // ---------------------------------------------------------------------------
   const threadPost = (note, body) => (REMOTE ? site("POST", "thread", { batch: note.batch, n: note.n, ...body }) : req("POST", "/thread", { batch: note.batch, n: note.n, ...body }));
   const STATUS_WORD = { pending: "waiting for Claude", working: "Claude is on it", done: "done", skipped: "skipped" };
-  function openThread(note) {
+  // focus: only when the person opened it (a tap on the pin). A reply from Claude or a refresh never
+  // takes the keyboard: what they were typing in the page must not end up in the thread.
+  function openThread(note, focus = false) {
+    const prevTa = popNote === note && popKind === "thread" ? popover.querySelector("textarea") : null;
+    const kept = prevTa ? prevTa.value : "", hadFocus = !!prevTa && root.activeElement === prevTa;
     popNote = note; popKind = "thread";
     if (note.unread) { note.unread = false; updatePin(note); }
     const inkDef = INKS.find((i) => i.id === note.color) || INKS[0];
@@ -862,7 +866,8 @@ svg.ink g.draft { opacity: .9; }
     popover.querySelector(".approve").addEventListener("click", () => approveNote(note));
     popover.querySelector(".x").addEventListener("click", () => closePopover());
     placePopover();
-    if (!matchMedia("(pointer:coarse)").matches) ta.focus({ preventScroll: true }); // on phones the keyboard waits for a tap
+    if (kept && !ta.disabled) { ta.value = kept; grow(); }
+    if (hadFocus || (focus && !matchMedia("(pointer:coarse)").matches)) ta.focus({ preventScroll: true }); // on phones the keyboard waits for a tap
   }
   async function sendReply(note, ta) {
     const t = (ta.value || "").trim();
@@ -874,15 +879,16 @@ svg.ink g.draft { opacity: .9; }
     note.status = "pending"; note.result = "";
     updatePin(note);
     if (REMOTE) { local.done.delete(note.batch); pollLoop(); }
+    totals = REMOTE ? localTotals() : { ...totals, open: (totals.open || 0) + 1 };
     phase = "sent"; renderToolbar();
-    if (popNote === note) openThread(note);
+    if (popNote === note) { const ta2 = popover.querySelector("textarea"); if (ta2) ta2.value = ""; openThread(note, true); }
   }
   async function approveNote(note) {
     try { await threadPost(note, { action: "approve" }); }
     catch (e) { toast(`Couldn't approve: ${e.message}.`); return; }
     notes = notes.filter((k) => k.id !== note.id);
     if (note.shape) shapes = shapes.filter((k) => k.id !== note.shape);
-    undo.length = 0; redo.length = 0; // approved is final: undo doesn't bring it back
+    approvedIds.add(note.id); if (note.shape) approvedIds.add(note.shape); // approved is final: undo doesn't bring it back
     closePopover(); renderInk(); renderPins(); save(); renderToolbar();
     toast(`Note ${note.n} approved.`, "ok");
   }
@@ -908,6 +914,7 @@ svg.ink g.draft { opacity: .9; }
   // ---------------------------------------------------------------------------
   // Mutations
   // ---------------------------------------------------------------------------
+  const approvedIds = new Set();
   function snapshot() { return JSON.stringify({ shapes, notes }); }
   function pushUndo() { undo.push(snapshot()); if (undo.length > 60) undo.shift(); redo.length = 0; renderToolbar(); }
   // Undo and redo move marks, never their sent state: what went out stays out (no resend).
@@ -917,7 +924,7 @@ svg.ink g.draft { opacity: .9; }
     const sentS = new Map(shapes.filter((k) => k.batch).map((k) => [k.id, k]));
     for (const n of s.notes) { const c = sentN.get(n.id); if (c) { n.batch = c.batch; n.status = c.status; n.result = c.result; } }
     for (const k of s.shapes) { const c = sentS.get(k.id); if (c) k.batch = c.batch; }
-    shapes = s.shapes; notes = s.notes; selected = null; renderInk(); renderPins(); save(); renderToolbar();
+    shapes = s.shapes.filter((k) => !approvedIds.has(k.id)); notes = s.notes.filter((n) => !approvedIds.has(n.id)); selected = null; renderInk(); renderPins(); save(); renderToolbar();
   }
   function doUndo() { if (!undo.length) return; redo.push(snapshot()); restore(undo.pop()); }
   function doRedo() { if (!redo.length) return; undo.push(snapshot()); restore(redo.pop()); }
@@ -1155,7 +1162,7 @@ svg.ink g.draft { opacity: .9; }
       const d = drag; drag = null;
       host.classList.remove("dragging");
       if (d.moved) { undo.push(d.before); if (undo.length > 60) undo.shift(); redo.length = 0; d.n.ctx = ctxAtPoint(d.n.x, d.n.y); renderPins(); save(); renderToolbar(); }
-      else if (d.n.batch) openThread(d.n);
+      else if (d.n.batch) openThread(d.n, true);
       else openPopover(d.n, false);
     };
     pinsLayer.addEventListener("pointerup", endPinDrag);
@@ -1545,6 +1552,8 @@ svg.ink g.draft { opacity: .9; }
           if (!b && (n.status === "done" || n.status === "skipped")) continue; // finished before the link was lost
           if (!b) { n.status = "skipped"; n.result = "lost: the session restarted or this device was revoked"; updatePin(n); continue; }
           const p = b.progress && b.progress[n.n];
+          const srv = b.threads && b.threads[n.n];
+          if (Array.isArray(srv) && srv.length >= (n.thread || []).length) n.thread = srv.map((m) => ({ from: m.from === "claude" ? "claude" : "user", text: String(m.text || "") }));
           if (p) { n.status = p.status; n.result = p.message || n.result; } else if (b.done && (n.status === "pending" || n.status === "working")) n.status = "done";
           updatePin(n);
         }
