@@ -776,7 +776,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       if (action === "revoke") {
         const n = remote.devices.size;
-        remote.devices.clear(); remote.codes.clear(); remote.sites.clear(); remote.origins.clear(); // used codes stay remembered
+        remote.devices.clear(); remote.codes.clear(); remote.sites.clear(); // used codes stay remembered
         if (remote.server) { remote.server.close(); remote.server.closeAllConnections?.(); remote.server = null; }
         return text({ ok: true, revoked: n, note: "Every paired device lost access and the remote gateway is closed." });
       }
@@ -1244,7 +1244,6 @@ const remote = {
   missesTotal: 0, // wrong codes from everyone since the last good one; too many voids every code
   devices: new Map(), // device token -> { id, name, createdAt, lastSeen, reserved, batches }
   sites: new Map(), // site token -> { device (its device token), origin, exp }: a page origin the person connected
-  origins: new Set(), // page origins connected at some point this run: they get CORS, so they can read a 401 and offer Reconnect
 };
 const SITE_TTL_MS = 24 * 60 * 60 * 1000;
 // Sites whose CSP blocks calls to the gateway: the gateway's own window (device cookie) relays the
@@ -1398,6 +1397,7 @@ function tell(m){if(op&&pageOrigin){try{op.postMessage(m,pageOrigin)}catch(e){}}
 function disarm(){clearTimeout(armT);$("go").disabled=true}
 function arm(){disarm();if(!asking||document.visibilityState!=="visible"||!document.hasFocus())return;armT=setTimeout(function(){if(document.visibilityState==="visible"&&document.hasFocus())$("go").disabled=false},800)}
 ["focus","pointerenter","pointermove"].forEach(function(t){window.addEventListener(t,function(){if($("go").disabled)arm()})});
+["pointerdown","mousedown","keydown","touchstart"].forEach(function(t){window.addEventListener(t,function(){if($("go").disabled)arm()},true)});
 window.addEventListener("blur",disarm);document.addEventListener("visibilitychange",function(){if(document.visibilityState!=="visible")disarm();else arm()});
 function ask(){if(!pageOrigin||!session)return;$("pair").hidden=true;$("org").textContent=pageOrigin;$("sess").textContent=session;$("ask").hidden=false;asking=true;arm()}
 function start(j){session=j.session;if(j.until)$("until").textContent=new Date(j.until).toLocaleString([],{weekday:"short",hour:"2-digit",minute:"2-digit"});if(pageOrigin&&!token)ask();else if(!pageOrigin)$("msg").textContent="Waiting for the page…";else startRelay()}
@@ -1575,7 +1575,6 @@ async function handleRemote(req, res) {
       const dk = [...remote.devices].find(([, v]) => v === d)[0];
       // One per device and site, shared by its tabs: a live one is handed out again.
       for (const [k, t] of remote.sites) if (t.device === dk && t.origin === o.origin && t.exp > Date.now()) return send(200, { ok: true, token: k, exp: t.exp });
-      remote.origins.add(o.origin);
       const token = crypto.randomBytes(32).toString("hex"), exp = Math.min(Date.now() + SITE_TTL_MS, d.createdAt + DEVICE_TTL_MS); // never past the pairing
       remote.sites.set(token, { device: dk, origin: o.origin, exp });
       log(`remote: device ${d.id} connected ${o.origin}`);
@@ -1588,9 +1587,9 @@ async function handleRemote(req, res) {
 // /r/t/*: called by the overlay from the page itself, with the site token. CORS for that origin only.
 async function handleSite(req, res, url, send) {
   const o = String(req.headers.origin || "");
-  // CORS only for origins someone connected: other sites can't even tell a gateway is there.
-  // (Also sites whose connection ended or was revoked alone, so their page can read the 401 and offer Reconnect.)
-  const known = /^https?:\/\/[^/]+$/.test(o) && remote.origins.has(o);
+  // CORS for any web origin, never with credentials: every call needs the site token. A page whose
+  // token died (revoke, session restart) must be able to read the 401 to forget it and connect again.
+  const known = /^https?:\/\/[^/]+$/.test(o);
   const cors = known ? { "Access-Control-Allow-Origin": o, Vary: "Origin" } : {};
   if (req.method === "OPTIONS") {
     res.writeHead(204, { ...cors, "Access-Control-Allow-Methods": "GET, POST", "Access-Control-Allow-Headers": "authorization, content-type", "Access-Control-Allow-Private-Network": "true", "Access-Control-Max-Age": "600", "Cache-Control": "no-store" });

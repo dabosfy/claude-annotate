@@ -1325,7 +1325,10 @@ svg.ink g.draft { opacity: .9; }
   let cspBlocked = false;
   if (REMOTE) {
     document.addEventListener("securitypolicyviolation", (e) => { if (String(e.blockedURI || "").startsWith(ORIGIN) && /connect-src|default-src/.test(e.effectiveDirective || e.violatedDirective || "")) cspBlocked = true; });
-    fetch(`${ORIGIN}/r/t/progress`, { mode: "cors", credentials: "omit", cache: "no-store" }).catch(() => {}); // a probe: blocked by CSP or not
+    // A probe at load: is the gateway blocked by CSP, and is the stored token still alive? A dead one
+    // (revoke, session restart) is forgotten now, so the first Send asks to connect instead of failing.
+    fetch(`${ORIGIN}/r/t/progress`, { mode: "cors", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer", headers: siteTok ? { Authorization: `Bearer ${siteTok.token}` } : {} })
+      .then((r) => { if (r.status === 401 && siteTok) dropTok(siteTok.token); }).catch(() => {});
   }
   let relayWin = null, relayReady = false, callSeq2 = 0; // a flag here: properties can't be set on another origin's window
   const relayCalls = new Map();
