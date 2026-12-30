@@ -164,7 +164,7 @@ tailscale serve --bg --https=8448 http://127.0.0.1:47621
 ### 2. Pair each device
 
 1. In the session: `/annotate:annotate remote`. It shows a QR code and a link (single use, 10 minutes).
-2. Scan the QR with the device, or open the link there, and tap **Pair** (the page names the host it pairs with).
+2. Scan the QR with the device, or open the link there, and tap **Pair** (the page names the host it pairs with). The QR is drawn for a dark terminal; if it doesn't scan, open the link.
 3. Add the **Annotate** bookmark it offers: on a computer, drag it to the bookmarks bar; on a phone or tablet, tap Copy, bookmark any page, edit the bookmark and paste as its address. The bookmark holds no password or token.
 
 The session tells you which device paired ("Safari on iPhone", its address and the time; the name comes from the browser and can be faked), so a pairing that wasn't you doesn't go unnoticed. Treat the link like a password until it's used: anyone who opens it first gets the pairing, and then yours says the code was already used. The code in it comes after `#`, so it never reaches a server log or another site, and the page wipes it from the address bar; it does stay in the device's browser history, harmless once used or after 10 minutes. The page pairs only after your tap, so another site that opens such a link can't pair your browser behind your back. The 6-digit code is also shown, to type on the pairing page by hand.

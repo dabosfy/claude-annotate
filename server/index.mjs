@@ -699,7 +699,7 @@ const TOOLS = [
   },
   {
     name: "annotate_remote",
-    description: "Draw from another device (phone, tablet or another computer), for when this session runs on a different machine. action 'pair' (default): opens the remote gateway where bind says and returns a single-use 6-digit code and the address to open on the device. The toolbar then runs in the real page in the user's own browser (signed in, interactive); the server never loads the page. 'status': paired devices. 'revoke': cut every device off and close the gateway.",
+    description: "Draw from another device (phone, tablet or another computer), for when this session runs on a different machine. action 'pair' (default): opens the remote gateway where bind says and returns a single-use link to open on the device (with a QR code of it, and its 6-digit code for typing by hand). The toolbar then runs in the real page in the user's own browser (signed in, interactive); the server never loads the page. 'status': paired devices. 'revoke': cut every device off and close the gateway.",
     inputSchema: { type: "object", properties: {
       action: { type: "string", enum: ["pair", "status", "revoke"] },
       bind: { type: "string", description: "Where the gateway listens, remembered for next time: 'local' (default, 127.0.0.1; publish it with tailscale serve or a tunnel and pass url), 'lan' (every interface, HTTPS), or one IP address of this machine (HTTPS; the way to use it on a LAN)." },
@@ -769,7 +769,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       const action = String(args.action || "pair");
       if (action === "revoke") {
         const n = remote.devices.size;
-        remote.devices.clear(); remote.codes.clear();
+        remote.devices.clear(); remote.codes.clear(); remote.used.clear();
         if (remote.server) { remote.server.close(); remote.server.closeAllConnections?.(); remote.server = null; }
         return text({ ok: true, revoked: n, note: "Every paired device lost access and the remote gateway is closed." });
       }
@@ -783,7 +783,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (rc.addresses.length > 1) out.other_addresses = rc.addresses.slice(1);
       if (rc.bind === "lan") out.warning = (rc.publicIps && rc.publicIps.length ? `This machine has a public address (${rc.publicIps.join(", ")}): the gateway is reachable from the internet there. ` : "") + "The gateway listens on every interface of this machine, a public IP included if it has one: anyone who can reach it sees the pairing page (the code still guards it). Prefer --bind <this machine's LAN IP>.";
       if (rc.selfSigned) out.certificate = { fingerprint_sha256: rc.fingerprint, note: "Self-signed: the browser warns once. Check that the SHA-256 fingerprint it shows is this one (the pairing page shows it too), then continue. Do that on the address above before using the bookmark. Trust is on first use: on a network you don't trust, use your own certificate (cert/key in the config) or Tailscale." };
-      out.note = "On the device: open the link (or scan the QR) and it pairs by itself, then add the Annotate bookmark it offers; on any page in that browser, tap the bookmark to get the toolbar. The link works once, for 10 minutes: don't paste it where others can see it. If a device pairs you get a channel line naming it. The code is the same as in the link, for typing it on the gateway page by hand. /annotate:annotate remote revoke cuts every device off.";
+      out.note = "On the device: open the link (or scan the QR) and it pairs by itself, then add the Annotate bookmark it offers; on any page in that browser, tap the bookmark to get the toolbar. The link works once, for 10 minutes: don't paste it where others can see it. The code is the same as in the link, for typing it on the gateway page by hand (give it too). In channel mode, a device that pairs shows up here as a line naming it; status lists devices either way. /annotate:annotate remote revoke cuts every device off.";
       out.config = CONFIG_FILE;
       return text(out);
     }
@@ -1233,6 +1233,7 @@ async function configureRemote(args = {}) {
 const remote = {
   server: null,
   codes: new Map(), // one-time pairing code -> expiry (ms)
+  used: new Map(), // code -> when it stops mattering: a used link opened again says so, and costs no try
   misses: new Map(), // client -> { n, until }: wrong codes per client
   missesTotal: 0, // wrong codes from everyone since the last good one; too many voids every code
   devices: new Map(), // device token -> { id, name, createdAt, lastSeen, reserved, batches }
@@ -1261,7 +1262,7 @@ function newCode() {
 // A QR code drawn with half blocks, light modules filled: reads right on a dark terminal.
 function qrText(data) {
   const q = qrcode(0, "L"); q.addData(data); q.make();
-  const n = q.getModuleCount(), m = 2; // quiet zone
+  const n = q.getModuleCount(), m = 4; // quiet zone, as the spec asks
   const light = (r, c) => r < 0 || c < 0 || r >= n || c >= n || !q.isDark(r, c);
   const rows = [];
   for (let r = -m; r < n + m; r += 2) {
@@ -1274,8 +1275,9 @@ function qrText(data) {
 // "Safari on iPhone", from a user agent: enough to tell your own device from someone else's.
 function deviceName(ua) {
   ua = String(ua || "");
-  const os = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android" : /Macintosh|Mac OS X/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux|X11/.test(ua) ? "Linux" : "a device";
-  const br = /Edg\//.test(ua) ? "Edge" : /Firefox\/|FxiOS/.test(ua) ? "Firefox" : /Chrome\/|CriOS/.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "a browser";
+  let os = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android" : /Macintosh|Mac OS X/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux|X11/.test(ua) ? "Linux" : "a device";
+  const br = /Edg\/|EdgiOS|EdgA/.test(ua) ? "Edge" : /SamsungBrowser/.test(ua) ? "Samsung Internet" : /OPR\/|OPiOS/.test(ua) ? "Opera" : /Firefox\/|FxiOS/.test(ua) ? "Firefox" : /Chrome\/|CriOS/.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "a browser";
+  if (os === "Mac" && br === "Safari") os = "Mac or iPad"; // iPadOS Safari says Macintosh by default
   return `${br} on ${os}`;
 }
 // Tell the session a device paired, so someone pairing with a leaked link doesn't go unnoticed.
@@ -1310,7 +1312,7 @@ function clientOf(req) {
 }
 const PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const PAGE_STYLE = `<style>body{font:16px/1.4 system-ui,-apple-system,sans-serif;margin:0;padding:24px;background:#14111a;color:#f4f1f7;max-width:760px}h1{font-size:20px}h2{font-size:17px;margin-top:28px}input,button,textarea{font:inherit;border-radius:12px;border:0;padding:12px 14px;box-sizing:border-box}#c{width:9ch;letter-spacing:.2em;font-size:22px;text-align:center}button{background:#ff4d8d;color:#2a0a17;font-weight:700}button:disabled{opacity:.5}button.sec{background:#2b2535;color:#f4f1f7}textarea{width:100%;height:110px;margin-top:8px;font-size:12px;background:#221d2b;color:#f4f1f7}.muted{color:#a39fad;font-size:14px}.err{color:#ff8a8a}ol{padding-left:22px}li{margin:4px 0}a.bl{display:inline-block;padding:10px 14px;border-radius:12px;background:#2b2535;color:#ff4d8d;font-weight:700;text-decoration:none}img{max-width:100%;border-radius:10px;margin:8px 0;border:1px solid #2b2535}.mono,code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;white-space:pre-wrap;word-break:break-all}#notes li{background:#221d2b;border-radius:8px;padding:6px 8px}</style>`;
-const PAIR_FORM = `<form id="f"><p class="muted">Or type the 6-digit code that <b>/annotate:annotate remote</b> showed:</p><input id="c" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required> <button>Pair</button></form>`;
+const PAIR_FORM = `<form id="f"><p class="muted">Type the 6-digit code that <b>/annotate:annotate remote</b> showed:</p><input id="c" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required> <button>Pair</button></form>`;
 const FP_LINE = () => (rc.selfSigned ? `<p class="muted">Certificate fingerprint (SHA-256), to compare with the one the session showed: <code class="fp">${rc.fingerprint}</code></p>` : "");
 const pairPage = () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Annotate · use it remotely</title>${PAGE_STYLE}</head>
 <body><h1>Claude Annotate</h1>
@@ -1330,8 +1332,20 @@ $("bl").onclick=function(e){e.preventDefault()};
 // The one-time code can come in the link (#c=123456): it never reaches a server log or a Referer, and is wiped
 // from the address bar. It pairs only after a tap on this page, which names the host: a link some other site
 // opens can't pair this browser with someone else's gateway, or burn its tries, behind the person's back.
-var m=/^#c=([0-9]{6})$/.exec(location.hash);if(m)history.replaceState(null,"",location.pathname);
-fetch("api/whoami",{credentials:"same-origin",headers:{"X-Annot-Remote":"1"}}).then(function(r){return r.ok?r.json():null}).then(function(j){if(j)return paired(j);if(m){$("host").textContent=location.host;$("ask").hidden=false;$("f").hidden=true;$("go").onclick=function(){$("go").disabled=true;pairWith(m[1],paired).then(function(ok){if(!ok){$("ask").hidden=true;$("f").hidden=false}})}}}).catch(function(){});
+function api(p,b){return fetch("api/"+p,{method:b?"POST":"GET",credentials:"same-origin",cache:"no-store",headers:b?{"X-Annot-Remote":"1","Content-Type":"application/json"}:{"X-Annot-Remote":"1"},body:b?JSON.stringify(b):undefined}).then(function(r){return r.ok?r.json():null}).catch(function(){return null})}
+function unpaired(){$("out").hidden=true;$("in").hidden=false;$("ask").hidden=true;$("f").hidden=false}
+function fromLink(){
+var h=location.hash,m=/[#&]c=\s*([0-9]{6})(?![0-9])/i.exec(h),hasC=/[#&]c=/i.test(h);
+if(hasC)history.replaceState(null,"",location.pathname);
+api("whoami").then(function(j){
+if(j){if(m)api("burn",{code:m[1]});return paired(j)}
+if(!hasC)return unpaired();
+if(!m){unpaired();$("err").textContent="This link is incomplete. Type the code from the session instead.";return}
+$("err").textContent="";$("out").hidden=true;$("in").hidden=false;$("host").textContent=location.host;$("ask").hidden=false;$("f").hidden=true;$("go").disabled=false;
+$("go").onclick=function(){$("go").disabled=true;pairWith(m[1],paired).then(function(ok){if(ok)return;api("whoami").then(function(j){if(j){$("err").textContent="";return paired(j)}$("ask").hidden=true;$("f").hidden=false})})}})}
+fromLink();
+window.addEventListener("hashchange",fromLink); // a new link opened in this same tab only changes the #
+window.addEventListener("pageshow",function(e){if(e.persisted)fromLink()}); // back from another page: paired may have changed
 pair(paired);
 $("cp").onclick=function(){navigator.clipboard.writeText($("bm").value).then(function(){$("cp").textContent="Copied"},function(){$("bm").select()})};})();`;
 const sendPage = () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Annotate · send</title>${PAGE_STYLE}</head>
@@ -1490,6 +1504,8 @@ async function handleRemote(req, res) {
     let body;
     try { body = JSON.parse((await readBody(req, 2048)) || "{}"); } catch { return send(400, { ok: false, error: "bad request" }); }
     const code = String(body.code || "").trim(), exp = remote.codes.get(code);
+    for (const [c, t] of remote.used) if (t < Date.now()) remote.used.delete(c);
+    if (remote.used.has(code)) return send(410, { ok: false, error: "This link was already used. If you didn't use it yourself, someone else may have: run /annotate:annotate remote status, and revoke if you see a device that isn't yours. For a new link, run /annotate:annotate remote." });
     if (!exp || exp < Date.now()) {
       const now = Date.now();
       const k = m && now - m.first < CODE_TTL_MS ? m : { n: 0, first: now, until: 0 }; // wrong codes within a 10-minute window
@@ -1497,9 +1513,10 @@ async function handleRemote(req, res) {
       if (k.n >= 5) { k.until = now + CODE_TTL_MS; k.n = 0; k.first = now; }
       remote.misses.set(who, k);
       if (++remote.missesTotal >= 50) { remote.codes.clear(); remote.missesTotal = 0; log("remote pairing: too many wrong codes overall, all codes voided"); }
-      return send(403, { ok: false, error: "Wrong, expired or already used code. Run /annotate:annotate remote again for a new one. If you didn't use this link yourself, someone else may have: run /annotate:annotate remote status, and revoke if you see a device that isn't yours." });
+      return send(403, { ok: false, error: "Wrong or expired code. Run /annotate:annotate remote again for a new one." });
     }
     remote.codes.delete(code); // one use
+    remote.used.set(code, Date.now() + CODE_TTL_MS);
     remote.missesTotal = 0;
     remote.misses.delete(who);
     const token = crypto.randomBytes(24).toString("hex");
@@ -1515,6 +1532,13 @@ async function handleRemote(req, res) {
     if (!d) return send(403, { ok: false, error: "forbidden" });
     const pathname = url.pathname.slice("/r/api".length);
     if (req.method === "GET" && pathname === "/whoami") return send(200, { ok: true, session: state.name, device: d.id, bookmarklet: bookmarklet(origin) });
+    if (req.method === "POST" && pathname === "/burn" && /^application\/json\b/.test(String(req.headers["content-type"] || ""))) {
+      // A link opened on a device that is already paired: use it up anyway, so it can't pair anyone else later.
+      let body; try { body = JSON.parse((await readBody(req, 256)) || "{}"); } catch { return send(400, { ok: false, error: "bad request" }); }
+      const c = String(body.code || "");
+      if (remote.codes.delete(c)) remote.used.set(c, Date.now() + CODE_TTL_MS);
+      return send(200, { ok: true });
+    }
     if (req.method === "GET" && pathname === "/poll") {
       // Only what concerns this device's batches.
       // Only events tagged with one of this device's batches: never the session-wide status line

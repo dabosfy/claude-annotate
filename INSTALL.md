@@ -61,7 +61,7 @@ Only when the session runs on another machine (a server) and the person draws fr
 - **Local + a tunnel**: a tunnel that forwards HTTPS to `http://127.0.0.1:47621`, then `/annotate:annotate remote --bind local --url https://<tunnel address>`.
 - **LAN**: `/annotate:annotate remote --bind <this machine's LAN IP>`. HTTPS with a self-signed certificate the plugin makes; tell the person to check the fingerprint it shows when the browser warns. `--bind lan` (every interface) only if they ask for it.
 
-The choice is remembered in `~/.config/claude-annotate/config.json`. The command shows an address and a single-use code to type on the device; the device then adds the Annotate bookmark and taps it on any page. `remote status` lists devices; `remote revoke` cuts them all off. The old name `phone` still works.
+The choice is remembered in `~/.config/claude-annotate/config.json`. The command shows a QR code and a single-use link (and its code); opening it on the device and tapping Pair pairs it and offers the Annotate bookmark to tap on any page. `remote status` lists devices; `remote revoke` cuts them all off. The old name `phone` still works.
 
 See "Use it remotely" in the README for details and the security model.
 

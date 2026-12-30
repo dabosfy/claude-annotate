@@ -141,7 +141,11 @@ const spawnServer = (env) => {
   const ok = await okRes.json();
   assert.ok(ok.ok && /^javascript:/.test(ok.bookmarklet) && ok.bookmarklet.includes(`${base}/r/overlay.js`), "pairs and returns a bookmarklet that loads the overlay");
   assert.ok(!/[0-9a-f]{40}/.test(ok.bookmarklet), "the bookmarklet carries no token");
-  assert.equal((await post("/r/pair", { code: pair2.code }, { "X-Forwarded-For": "100.64.0.9" })).status, 403, "code is single-use");
+  const again = await post("/r/pair", { code: pair2.code }, { "X-Forwarded-For": "100.64.0.11" });
+  assert.ok(again.status === 410 && /already used/.test((await again.json()).error), "a used link says so");
+  for (let i = 0; i < 6; i++) await post("/r/pair", { code: pair2.code }, { "X-Forwarded-For": "100.64.0.11" });
+  const fresh = JSON.parse((await c2.callTool({ name: "annotate_remote", arguments: {} })).content[0].text);
+  assert.notEqual((await post("/r/pair", { code: fresh.code }, { "X-Forwarded-For": "100.64.0.11" })).status, 429, "opening a used link again costs no tries");
   assert.match((await c2.callTool({ name: "annotate_remote", arguments: { action: "status" } })).content[0].text, /Safari on iPhone/, "the session sees which device paired");
   const cookie = okRes.headers.get("set-cookie") || "";
   assert.match(cookie, /HttpOnly/i, "device cookie is HttpOnly");
@@ -155,6 +159,11 @@ const spawnServer = (env) => {
   for (const p of ["/r/draw", "/r/draw.js", "/r/api/shot?u=http://example.com/"]) assert.equal((await fetch(base + p, { headers: { Cookie: C, "X-Annot-Remote": "1" } })).status, 404, `${p} is gone (the server renders nothing)`);
   assert.equal((await fetch(`${base}/r/pair`, { method: "POST", headers: { "Content-Type": "application/json", "X-Forwarded-For": "100.64.0.10" }, body: "{" })).status, 400, "bad json is a 400");
   const RH = { Cookie: C, "X-Annot-Remote": "1" };
+  {
+    const extra = JSON.parse((await c2.callTool({ name: "annotate_remote", arguments: {} })).content[0].text);
+    assert.equal((await post("/r/api/burn", { code: extra.code }, RH)).status, 200, "a paired device uses up a link it opens");
+    assert.equal((await post("/r/pair", { code: extra.code }, { "X-Forwarded-For": "100.64.0.12" })).status, 410, "so nobody else can pair with it");
+  }
   assert.equal((await fetch(`${base}/r/api/whoami`)).status, 403, "api needs the device");
   assert.equal((await fetch(`${base}/r/api/whoami`, { headers: { Cookie: C } })).status, 403, "cookie alone is not enough (CSRF header)");
   assert.equal((await fetch(`${base}/r/api/whoami`, { headers: RH })).status, 200, "device works");
