@@ -1542,6 +1542,7 @@ svg.ink g.draft { opacity: .9; }
       for (const id of [...local.batches].filter((b) => !local.done.has(b))) {
         const b = known.get(id);
         for (const n of notes.filter((k) => k.batch === id)) {
+          if (!b && (n.status === "done" || n.status === "skipped")) continue; // finished before the link was lost
           if (!b) { n.status = "skipped"; n.result = "lost: the session restarted or this device was revoked"; updatePin(n); continue; }
           const p = b.progress && b.progress[n.n];
           if (p) { n.status = p.status; n.result = p.message || n.result; } else if (b.done && (n.status === "pending" || n.status === "working")) n.status = "done";
