@@ -774,7 +774,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         return text({ ok: true, revoked: n, note: "Every paired device lost access and the remote gateway is closed." });
       }
       if (action === "status") {
-        return text({ ok: true, gateway: remote.server ? { bind: rc.bind, listen: hostPort(rc.listen, rc.port), addresses: rc.addresses, fingerprint: rc.selfSigned ? rc.fingerprint : undefined } : "off", config: CONFIG_FILE, devices: [...remote.devices.values()].map((d) => ({ id: d.id, name: d.name, since: new Date(d.createdAt).toISOString(), lastSeen: new Date(d.lastSeen).toISOString() })) });
+        return text({ ok: true, gateway: remote.server ? { bind: rc.bind, listen: hostPort(rc.listen, rc.port), addresses: rc.addresses, fingerprint: rc.selfSigned ? rc.fingerprint : undefined } : "off", config: CONFIG_FILE, devices: [...remote.devices.values()].map((d) => ({ id: d.id, name: d.name, from: d.from, since: new Date(d.createdAt).toISOString(), lastSeen: new Date(d.lastSeen).toISOString() })) });
       }
       await startRemote(args);
       const code = newCode();
@@ -1282,7 +1282,7 @@ function deviceName(ua) {
 async function announcePairing(d) {
   log(`remote pairing: device ${d.id} paired (${d.name})`);
   if (state.mode !== "channel") return;
-  await mcp.notification({ method: "notifications/claude/channel", params: { content: `Remote: ${d.name} just paired with this session's gateway (device ${d.id}). Tell the user in one line; if it wasn't them, /annotate:annotate remote revoke cuts it off.`, meta: { event: "paired", device: d.id } } }).catch((e) => log(`channel push failed: ${e.message}`));
+  await mcp.notification({ method: "notifications/claude/channel", params: { content: `Remote: ${d.name} (${/^[0-9a-fA-F.:]+$/.test(d.from) ? d.from : "unknown address"}) just paired with this session's gateway at ${new Date(d.createdAt).toTimeString().slice(0, 5)} (device ${d.id}). The name comes from the browser and can be faked. Tell the user in one line; if it wasn't them, /annotate:annotate remote revoke cuts it off.`, meta: { event: "paired", device: d.id } } }).catch((e) => log(`channel push failed: ${e.message}`));
 }
 // Carries no secret: it loads the overlay script into the page it is tapped on.
 const CSP_BLOCKED = "This site doesn't let Claude Annotate load (its security policy blocks outside scripts). Annotate it from the computer where Claude runs instead.";
@@ -1314,7 +1314,7 @@ const PAIR_FORM = `<form id="f"><p class="muted">Or type the 6-digit code that <
 const FP_LINE = () => (rc.selfSigned ? `<p class="muted">Certificate fingerprint (SHA-256), to compare with the one the session showed: <code class="fp">${rc.fingerprint}</code></p>` : "");
 const pairPage = () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Annotate · use it remotely</title>${PAGE_STYLE}</head>
 <body><h1>Claude Annotate</h1>
-<div id="in"><p id="auto" class="muted" hidden>Pairing…</p>${FP_LINE()}${PAIR_FORM}</div>
+<div id="in"><div id="ask" hidden><p>Pair this browser with the Claude session at <b class="mono" id="host"></b>?</p><p class="muted">Only if you just ran /annotate:annotate remote there yourself.</p><p><button id="go" type="button">Pair</button></p></div>${FP_LINE()}${PAIR_FORM}</div>
 <div id="out" hidden><p>Connected to <b id="who"></b>.</p>
 <h2>Add this bookmark</h2>
 <p id="desk"><a class="bl" id="bl" href="#">Annotate</a> <span class="muted">drag it to the bookmarks bar</span></p>
@@ -1327,9 +1327,11 @@ const PAIR_JS = `(function(){var $=function(i){return document.getElementById(i)
 var touch=matchMedia("(pointer:coarse)").matches;$(touch?"desk":"mob").hidden=true;
 function paired(j){$("who").textContent=j.session;$("bm").value=j.bookmarklet;$("bl").setAttribute("href",j.bookmarklet);$("out").hidden=false;$("in").hidden=true}
 $("bl").onclick=function(e){e.preventDefault()};
-// The one-time code can come in the link (#c=123456): it never reaches a server log or a Referer, and is wiped from the address bar.
+// The one-time code can come in the link (#c=123456): it never reaches a server log or a Referer, and is wiped
+// from the address bar. It pairs only after a tap on this page, which names the host: a link some other site
+// opens can't pair this browser with someone else's gateway, or burn its tries, behind the person's back.
 var m=/^#c=([0-9]{6})$/.exec(location.hash);if(m)history.replaceState(null,"",location.pathname);
-fetch("api/whoami",{credentials:"same-origin",headers:{"X-Annot-Remote":"1"}}).then(function(r){return r.ok?r.json():null}).then(function(j){if(j)return paired(j);if(m){$("auto").hidden=false;$("f").hidden=true;pairWith(m[1],paired).then(function(ok){$("auto").hidden=true;if(!ok)$("f").hidden=false})}}).catch(function(){});
+fetch("api/whoami",{credentials:"same-origin",headers:{"X-Annot-Remote":"1"}}).then(function(r){return r.ok?r.json():null}).then(function(j){if(j)return paired(j);if(m){$("host").textContent=location.host;$("ask").hidden=false;$("f").hidden=true;$("go").onclick=function(){$("go").disabled=true;pairWith(m[1],paired).then(function(ok){if(!ok){$("ask").hidden=true;$("f").hidden=false}})}}}).catch(function(){});
 pair(paired);
 $("cp").onclick=function(){navigator.clipboard.writeText($("bm").value).then(function(){$("cp").textContent="Copied"},function(){$("bm").select()})};})();`;
 const sendPage = () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Annotate · send</title>${PAGE_STYLE}</head>
@@ -1495,14 +1497,14 @@ async function handleRemote(req, res) {
       if (k.n >= 5) { k.until = now + CODE_TTL_MS; k.n = 0; k.first = now; }
       remote.misses.set(who, k);
       if (++remote.missesTotal >= 50) { remote.codes.clear(); remote.missesTotal = 0; log("remote pairing: too many wrong codes overall, all codes voided"); }
-      return send(403, { ok: false, error: "Wrong or expired code. Run /annotate:annotate remote again for a new one." });
+      return send(403, { ok: false, error: "Wrong, expired or already used code. Run /annotate:annotate remote again for a new one. If you didn't use this link yourself, someone else may have: run /annotate:annotate remote status, and revoke if you see a device that isn't yours." });
     }
     remote.codes.delete(code); // one use
     remote.missesTotal = 0;
     remote.misses.delete(who);
     const token = crypto.randomBytes(24).toString("hex");
     const id = crypto.randomBytes(3).toString("hex");
-    const dev = { id, name: deviceName(req.headers["user-agent"]), createdAt: Date.now(), lastSeen: Date.now(), reserved: new Set(), batches: new Set() };
+    const dev = { id, name: deviceName(req.headers["user-agent"]), from: who.slice(0, 64), createdAt: Date.now(), lastSeen: Date.now(), reserved: new Set(), batches: new Set() };
     remote.devices.set(token, dev);
     announcePairing(dev);
     const secure = rc.scheme === "https" ? "; Secure" : "";
