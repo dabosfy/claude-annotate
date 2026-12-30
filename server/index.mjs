@@ -673,10 +673,11 @@ async function deliverMsg(msg, meta) {
   return pushed;
 }
 const threadOf = (b, n) => { b.threads ||= {}; return (b.threads[n] ||= []); };
-const quoteLine = (t) => `"${String(t).replace(/\s+/g, " ").trim()}"`;
+const quoteLine = (t) => JSON.stringify(String(t).replace(/\s+/g, " ").trim()); // quotes inside are escaped
 async function threadFromUser(b, n, body) {
   if (!b || !Array.isArray(b.noteNums) || !b.noteNums.includes(n)) return { code: 404, body: { ok: false, error: "no such note" } };
   const approve = body.action === "approve";
+  if (approve && (b.approved || []).includes(n)) return { code: 200, body: { ok: true, already: true } }; // approving twice says nothing new
   const t = approve ? "" : str(body.text, 2000).trim();
   if (!approve && !t) return { code: 400, body: { ok: false, error: "write something first" } };
   const th = threadOf(b, n);
@@ -1745,7 +1746,7 @@ async function siteCall(req, url, pathname, { d, origin }, reply) {
     return send(200, { ok: true, first, seq: eventSeq, run: SESSION_ID }); // run: batch ids restart with the session; seq: poll from here to miss nothing of the coming batch
   }
   if (pathname === "/thread") {
-    if (!rateOk(d, "thread", 120)) return send(429, { ok: false, error: "too many replies in the last hour" });
+    if (!rateOk(d, `thread ${origin}`, 120)) return send(429, { ok: false, error: "too many replies in the last hour" });
     const id = Number(body.batch);
     if (!ofSite(id)) return send(404, { ok: false, error: "no such note" });
     const r = await threadFromUser(state.batches.find((x) => x.id === id), Number(body.n), body);
