@@ -1310,6 +1310,12 @@ svg.ink g.draft { opacity: .9; }
     if (meta && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? doRedo() : doUndo(); return; }
     if (meta && e.key === "Enter") { e.preventDefault(); send(); return; }
     if (meta || e.altKey) return;
+    // A thread balloon is open (Claude's reply opened it without focus): typing goes to the reply box,
+    // not to the one-letter tool shortcuts.
+    if (popKind === "thread" && popNote && !popover.classList.contains("hidden") && e.key.length === 1) {
+      const ta = popover.querySelector("textarea");
+      if (ta && !ta.disabled) { ta.focus({ preventScroll: true }); return; } // the key lands in it
+    }
     const k = e.key.toLowerCase();
     if (e.key === "Escape" && menu && !menu.classList.contains("hidden")) { closeMenu(); return; }
     if (e.key === "Escape") { if (clearArmed) disarmClear(); else if (mode === "draw") setMode("browse"); return; } // never steals the page's own Escape
