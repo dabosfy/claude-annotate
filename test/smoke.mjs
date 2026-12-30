@@ -238,6 +238,11 @@ const spawnServer = (env) => {
   assert.doesNotThrow(() => new Function(conJs), "the connect window's script parses");
   assert.match((await c2.callTool({ name: "annotate_remote", arguments: { action: "status" } })).content[0].text, /"https:\/\/example.com"/, "status lists the connected sites");
   {
+    const f1 = (await (await tpost("/r/t/numbers", { count: 1 })).json()).first;
+    const { first: f2 } = await (await tpost("/r/t/numbers", { count: 1, after: f1 + 40 })).json();
+    assert.equal(f2, f1 + 41, "numbers skip past pins the page still shows (sent before a session restart)");
+  }
+  {
     const tok3 = (await (await post("/r/api/site", { origin: "https://third.example" }, RH)).json()).token;
     assert.match((await c2.callTool({ name: "annotate_remote", arguments: { action: "revoke", site: "https://third.example/any/page" } })).content[0].text, /"revoked": 1/, "one site can be revoked alone");
     assert.equal((await tget("/r/t/progress", "https://third.example", tok3)).status, 401, "its token is void");
