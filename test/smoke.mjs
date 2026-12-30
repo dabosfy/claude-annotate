@@ -181,7 +181,8 @@ const spawnServer = (env) => {
   assert.match(tok, /^[a-f0-9]{64}$/, "site token issued");
   assert.equal((await (await post("/r/api/site", { origin: SITE }, RH)).json()).token, tok, "a second tab of the site gets the same token");
   const unk = await fetch(`${base}/r/t/numbers`, { method: "OPTIONS", headers: { Origin: "https://nobody.example", "Access-Control-Request-Method": "POST" } });
-  assert.equal(unk.headers.get("access-control-allow-origin"), null, "no CORS for sites nobody connected");
+  assert.equal(unk.headers.get("access-control-allow-origin"), "https://nobody.example", "CORS for any web origin (no credentials): a page whose token died must read its 401");
+  assert.equal(unk.headers.get("access-control-allow-credentials"), null, "never with credentials");
   const relayH = (o) => ({ ...RH, "X-Annot-Site": tok, "X-Annot-Page-Origin": o });
   assert.equal((await fetch(`${base}/r/api/t/progress`, { headers: relayH(SITE) })).status, 200, "the gateway's window can relay for the connected site (CSP connect-src sites)");
   assert.equal((await fetch(`${base}/r/api/t/progress`, { headers: relayH("https://evil.example") })).status, 401, "but only for the token's own origin");
