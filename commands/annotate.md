@@ -39,8 +39,19 @@ the pin (selector, text, React components, source file when known), marks
    page and deletes the temporary screenshots.
 7. One short closing line in the terminal.
 
-Use `annotate_reply` for a question you can't resolve yourself; it shows as a
-toast on the page. Prefer a sensible assumption over a question.
+Each note has a thread on the page. To ask about one note, or to say what you
+changed when it isn't obvious, use `annotate_reply(text, batch, note)`: it opens in
+that note's balloon and the user can answer there. Without `note` it is a toast.
+Prefer a sensible assumption over a question. On remote pages the page's scripts
+can read what you write: never put secrets, credentials or internal paths there.
+
+## When the user replies in a thread
+
+A short event says `the user replied in the note's thread` (meta `event="thread"`),
+with the last lines of the thread. Answer with `annotate_reply(text, batch, note)`.
+If the reply asks for a change, do it as above: `annotate_progress(note, …, batch)`
+and `annotate_done(summary, batch)`. An `event="approved"` message means the user
+closed that note: nothing to do. One short line in the terminal at most.
 
 ## Poll mode only (`--poll`)
 
