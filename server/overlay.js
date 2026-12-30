@@ -1521,8 +1521,23 @@ svg.ink g.draft { opacity: .9; }
   }
   // Reconnect: connect again if needed, catch up on where the open batches stand, follow them again.
   // Batches the session no longer knows (it restarted, or the device was revoked) are marked lost.
+  // Batch ids start again at 1 when the session restarts: batches from an earlier run are retired
+  // (open notes marked lost, ids set aside) so a new batch with the same id isn't mistaken for them.
+  let run = null;
+  function retireRun(newRun) {
+    if (run && newRun && newRun !== run) {
+      for (const n of notes) if (n.batch && typeof n.batch === "number") {
+        if (!local.done.has(n.batch) && n.status !== "done" && n.status !== "skipped") { n.status = "skipped"; n.result = "lost: the session restarted"; updatePin(n); }
+        n.batch = `old-${run}-${n.batch}`;
+      }
+      for (const sh of shapes) if (sh.batch && typeof sh.batch === "number") sh.batch = `old-${run}-${sh.batch}`;
+      local.batches.clear(); local.done.clear();
+    }
+    if (newRun) run = newRun;
+  }
   async function catchUp() {
       const r = await site("GET", "progress");
+      retireRun(r.run);
       const known = new Map((r.batches || []).map((b) => [b.batch, b]));
       for (const id of [...local.batches].filter((b) => !local.done.has(b))) {
         const b = known.get(id);
@@ -1572,6 +1587,7 @@ svg.ink g.draft { opacity: .9; }
   const b64 = (blob) => (blob instanceof Blob ? new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || null); r.onerror = () => res(null); r.readAsDataURL(blob); }) : Promise.resolve(null));
   async function runRemoteSend(ns, ss) {
     const num = await site("POST", "numbers", { count: ns.length, after: notes.reduce((m, k) => (k.batch && k.n > m ? k.n : m), 0) });
+    retireRun(num.run); // a restarted session: earlier batches are set aside before this one takes an id
     // The session's note numbers, before the picture, so the pins in it match the batch.
     ns.sort((a, b) => a.n - b.n).forEach((n, i) => { n.n = Number(num.first) + i; });
     renderPins();
