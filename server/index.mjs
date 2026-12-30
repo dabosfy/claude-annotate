@@ -1620,7 +1620,7 @@ async function siteCall(req, url, pathname, { d, origin }, reply) {
     if (!rateOk(d, "numbers", 60)) return send(429, { ok: false, error: "too many Sends in the last hour" });
     const count = Math.round(clampN(Number(body.count) || 0, 0, 200));
     // The page's highest pin (sent before a session restart): new notes never reuse its numbers.
-    const after = Math.round(clampN(Number(body.after) || 0, 0, 1e6));
+    const after = Math.round(clampN(Number(body.after) || 0, 0, state.nextNote + 500)); // a page can't push numbering far ahead
     if (after >= state.nextNote) { state.nextNote = after + 1; d.reserved = new Set([...d.reserved].filter((v) => v > after)); }
     // A failed Send left numbers unused: hand the same ones out again instead of skipping ahead.
     const held = [...d.reserved].sort((a, b) => a - b);
