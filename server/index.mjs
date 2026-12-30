@@ -1610,7 +1610,7 @@ async function siteCall(req, url, pathname, { d, origin }, reply) {
   }
   if (req.method === "GET" && pathname === "/progress") {
     const list = state.batches.filter((b) => ofSite(b.id)).slice(-10).map((b) => ({ batch: b.id, done: !!b.done, summary: b.summary || "", notes: b.noteNums, progress: b.progress }));
-    return send(200, { ok: true, seq: eventSeq, session: state.name, batches: list });
+    return send(200, { ok: true, seq: eventSeq, session: state.name, run: SESSION_ID, batches: list });
   }
   if (req.method !== "POST") return send(404, { ok: false, error: "not found" });
   if (!/^application\/json\b/.test(String(req.headers["content-type"] || ""))) return send(415, { ok: false, error: "json only" });
@@ -1631,7 +1631,7 @@ async function siteCall(req, url, pathname, { d, origin }, reply) {
     else { first = state.nextNote; state.nextNote += count; }
     d.reserved = new Set();
     for (let i = 0; i < count; i++) d.reserved.add(first + i);
-    return send(200, { ok: true, first, seq: eventSeq }); // seq: poll from here to miss nothing of the coming batch
+    return send(200, { ok: true, first, seq: eventSeq, run: SESSION_ID }); // run: batch ids restart with the session; seq: poll from here to miss nothing of the coming batch
   }
   if (pathname === "/batch") {
     let u;
