@@ -127,6 +127,8 @@ const spawnServer = (env) => {
   const pair = JSON.parse((await c2.callTool({ name: "annotate_remote", arguments: {} })).content[0].text);
   assert.match(pair.code, /^\d{6}$/, "six-digit code");
   assert.equal(pair.bind, "local", "local is the default");
+  assert.equal(pair.link, `http://127.0.0.1:${port}/r/#c=${pair.code}`, "one link carries the code, after the #");
+  assert.ok(pair.qr.split("\n").length > 10 && /^[█▀▄ \n]+$/.test(pair.qr), "and a QR code of it");
   const base = `http://127.0.0.1:${port}`;
   const post = (p, b, h = {}) => fetch(base + p, { method: "POST", headers: { "Content-Type": "application/json", ...h }, body: JSON.stringify(b) });
   assert.equal((await fetch(`${base}/r/`)).status, 200, "pairing page");
@@ -135,11 +137,12 @@ const spawnServer = (env) => {
   for (let i = 0; i < 4; i++) await post("/r/pair", { code: wrong });
   assert.equal((await post("/r/pair", { code: pair.code })).status, 429, "five wrong codes lock that client out");
   const pair2 = JSON.parse((await c2.callTool({ name: "annotate_phone", arguments: {} })).content[0].text); // old name still works
-  const okRes = await post("/r/pair", { code: pair2.code }, { "X-Forwarded-For": "100.64.0.9" });
+  const okRes = await post("/r/pair", { code: pair2.code }, { "X-Forwarded-For": "100.64.0.9", "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1" });
   const ok = await okRes.json();
   assert.ok(ok.ok && /^javascript:/.test(ok.bookmarklet) && ok.bookmarklet.includes(`${base}/r/overlay.js`), "pairs and returns a bookmarklet that loads the overlay");
   assert.ok(!/[0-9a-f]{40}/.test(ok.bookmarklet), "the bookmarklet carries no token");
   assert.equal((await post("/r/pair", { code: pair2.code }, { "X-Forwarded-For": "100.64.0.9" })).status, 403, "code is single-use");
+  assert.match((await c2.callTool({ name: "annotate_remote", arguments: { action: "status" } })).content[0].text, /Safari on iPhone/, "the session sees which device paired");
   const cookie = okRes.headers.get("set-cookie") || "";
   assert.match(cookie, /HttpOnly/i, "device cookie is HttpOnly");
   assert.match(cookie, /SameSite=Strict/i, "device cookie is SameSite=Strict");
@@ -214,7 +217,7 @@ const spawnServer = (env) => {
   const c3 = await spawnServer({});
   await assert.rejects(c3.callTool({ name: "annotate_remote", arguments: { bind: "203.0.113.77" } }), /isn't an address of this machine/, "only this machine's addresses");
   const pair = JSON.parse((await c3.callTool({ name: "annotate_remote", arguments: { bind: "127.0.0.1", port } })).content[0].text);
-  assert.equal(pair.open, `https://127.0.0.1:${port}/r/`, "https on that address");
+  assert.equal(pair.link, `https://127.0.0.1:${port}/r/#c=${pair.code}`, "https on that address");
   assert.match(pair.certificate.fingerprint_sha256, /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/, "shows the certificate's fingerprint");
   const cfg = JSON.parse(fs.readFileSync(path.join(CFG_HOME, "claude-annotate", "config.json"), "utf8"));
   assert.equal(cfg.remote.bind, "127.0.0.1", "the choice is remembered in the plugin's config");
