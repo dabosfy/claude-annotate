@@ -1,7 +1,7 @@
 {
   "name": "annotate",
   "displayName": "Claude Annotate (Dabosfy fork)",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Draw and leave notes on any web page, from the desktop or remotely from another device (Tailscale, a tunnel or your LAN), then send it into the Claude Code session you pick. Progress comes back onto the page. Copy puts the marked-up page on the clipboard. Fork of FinalAngel/claude-annotate (MIT).",
   "author": {
     "name": "Angelo Dini (original), Dabosfy (fork)"
