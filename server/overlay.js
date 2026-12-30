@@ -332,6 +332,20 @@ svg.ink g.draft { opacity: .9; }
 .pop .ok:hover { filter: brightness(1.06); }
 .pop .ok:active { transform: scale(.96); }
 
+.pin .badge { position: absolute; left: 9px; top: -19px; width: 10px; height: 10px; border-radius: 999px; background: #FF4D8D; box-shadow: 0 0 0 2px rgba(20,17,26,.9); display: none; pointer-events: none; }
+.pin.unread .badge { display: block; }
+.pop .msgs { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow: auto; margin: 0 0 8px; }
+.pop .msg { padding: 7px 9px; border-radius: 10px; font-size: 12.5px; line-height: 1.35; white-space: pre-wrap; word-break: break-word; max-width: 88%; }
+.pop .msg.you { align-self: flex-end; background: rgba(255,255,255,.1); }
+.pop .msg.claude { align-self: flex-start; background: rgba(53,215,255,.14); }
+.pop .msg .who { display: block; font-size: 10.5px; color: rgba(244,241,247,.5); margin-bottom: 2px; font-weight: 600; }
+.pop .row { display: flex; gap: 8px; justify-content: space-between; align-items: center; margin-top: 8px; }
+.pop .approve { height: 28px; padding: 0 12px; border: 0; border-radius: 999px; background: #4ADE80; color: #06240F; font-family: inherit; font-size: 12px; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; }
+.pop .x { width: 26px; height: 26px; }
+.chip, .sel .cmt { position: absolute; height: 28px; border: 0; border-radius: 999px; display: flex; align-items: center; gap: 6px; cursor: pointer; pointer-events: auto; font-family: inherit; font-size: 12px; font-weight: 600;
+  background: rgba(20,17,26,.92); color: #F4F1F7; box-shadow: inset 0 1px 0 rgba(255,255,255,.1), 0 0 0 1px rgba(255,255,255,.08), 0 10px 24px -12px rgba(0,0,0,.7); animation: pop .2s cubic-bezier(.34,1.56,.64,1) both; }
+.chip { padding: 0 11px; margin-top: -40px; }
+.sel .cmt { right: 20px; top: -44px; width: 28px; padding: 0; justify-content: center; }
 .sel { position: absolute; pointer-events: none; }
 .sel .del { position: absolute; right: -14px; top: -44px; width: 28px; height: 28px; border-radius: 999px; border: 0; padding: 0; display: grid; place-items: center; cursor: pointer; pointer-events: auto;
   background: rgba(20,17,26,.92); color: #FF8A8A; box-shadow: inset 0 1px 0 rgba(255,255,255,.1), 0 0 0 1px rgba(255,255,255,.08), 0 10px 24px -12px rgba(0,0,0,.7); animation: pop .2s cubic-bezier(.34,1.56,.64,1) both; }
@@ -682,6 +696,12 @@ svg.ink g.draft { opacity: .9; }
     del.title = "Delete (⌫)";
     del.addEventListener("click", (e) => { e.stopPropagation(); deleteSelected(); });
     selBox.appendChild(del);
+    if (!notes.some((n) => n.shape === s.id)) {
+      const cmt = el("button", "cmt", svgIcon("note", 15));
+      cmt.title = "Comment on this mark";
+      cmt.addEventListener("click", (e) => { e.stopPropagation(); commentOn(s); });
+      selBox.appendChild(cmt);
+    }
     for (const [k, hx, hy] of handlesOf(s)) {
       const h = el("span", `hdl ${k}`);
       h.style.left = hx - b.x + "px"; h.style.top = hy - b.y + "px";
@@ -708,16 +728,18 @@ svg.ink g.draft { opacity: .9; }
       const p = el("div", `pin ${n.status || "draft"}`);
       p.dataset.id = n.id;
       p.style.cssText = `left:${n.x}px;top:${n.y}px;--ink:${inkDef.hex};--ink-dark:${inkDef.dark};--ink-soft:${inkDef.hex}55`;
-      p.innerHTML = th(`<span class="ring"></span><button class="dot" type="button" aria-label="Note ${esc(n.n)}"><span class="n">${esc(n.n)}</span>${svgIcon("check", 15)}</button><span class="tag" title="${esc(n.text)}">${tagHtml(n)}</span>`);
+      p.innerHTML = th(`<span class="ring"></span><button class="dot" type="button" aria-label="Note ${esc(n.n)}"><span class="n">${esc(n.n)}</span>${svgIcon("check", 15)}</button><span class="tag" title="${esc(n.text)}">${tagHtml(n)}</span><span class="badge"></span>`);
+      if (n.unread) p.classList.add("unread");
       pinsLayer.appendChild(p);
     }
     if (keep) pinsLayer.appendChild(keep);
+    if (chip) pinsLayer.appendChild(chip);
   }
   function tagHtml(n) { return `<span class="txt">${esc(n.text || "…")}</span>${n.result ? `<span class="res">${esc(n.result)}</span>` : ""}`; }
   function updatePin(n) {
     const p = pinsLayer.querySelector(`.pin[data-id="${n.id}"]`);
     if (!p) return renderPins();
-    p.className = `pin ${n.status || "draft"}`;
+    p.className = `pin ${n.status || "draft"}${n.unread ? " unread" : ""}`;
     p.querySelector(".tag").innerHTML = th(tagHtml(n));
   }
   function wigglePins(stagger = 50) {
@@ -729,7 +751,7 @@ svg.ink g.draft { opacity: .9; }
   // ---------------------------------------------------------------------------
   // Popover (note text)
   // ---------------------------------------------------------------------------
-  let popNote = null;
+  let popNote = null, popKind = "edit";
   // The dev server may full-reload the page mid-sentence; keep the open note's text so mount can reopen it.
   const DRAFT_KEY = "claude-annotate:draft";
   const stashDraft = (v) => { try { v ? sessionStorage.setItem(DRAFT_KEY, JSON.stringify(v)) : sessionStorage.removeItem(DRAFT_KEY); } catch { /* ignore */ } };
@@ -784,6 +806,7 @@ svg.ink g.draft { opacity: .9; }
   }
   function commitPopover() {
     if (!popNote) return;
+    if (popKind === "thread") { closePopover(); return; } // a half-written reply is not the note's text
     const ta = popover.querySelector("textarea");
     const t = (ta.value || "").trim();
     if (!t) { deleteNote(popNote.id); closePopover(); return; }
@@ -799,11 +822,87 @@ svg.ink g.draft { opacity: .9; }
   }
   function closePopover() {
     const was = popNote;
+    popKind = "edit";
     popover.classList.add("hidden");
     popover.innerHTML = th("");
     popNote = null;
     stashDraft(null);
     if (was) { const d = pinsLayer.querySelector(`.pin[data-id="${was.id}"] .dot`); if (d) d.focus({ preventScroll: true }); }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Threads: a sent note's balloon, where Claude and the person talk until it's approved
+  // ---------------------------------------------------------------------------
+  const threadPost = (note, body) => (REMOTE ? site("POST", "thread", { batch: note.batch, n: note.n, ...body }) : req("POST", "/thread", { batch: note.batch, n: note.n, ...body }));
+  const STATUS_WORD = { pending: "waiting for Claude", working: "Claude is on it", done: "done", skipped: "skipped" };
+  function openThread(note) {
+    popNote = note; popKind = "thread";
+    if (note.unread) { note.unread = false; updatePin(note); }
+    const inkDef = INKS.find((i) => i.id === note.color) || INKS[0];
+    popover.style.setProperty("--ink", inkDef.hex);
+    popover.style.setProperty("--ink-dark", inkDef.dark);
+    const msgs = [{ from: "user", text: note.text }, ...(note.thread || [])];
+    popover.innerHTML = th(`
+      <div class="head"><span class="num">${esc(note.n)}</span><span class="title">Note ${esc(note.n)} · ${esc(STATUS_WORD[note.status] || "sent")}</span>
+        <button class="tb x" type="button" title="Close (esc)">${svgIcon("x", 15)}</button></div>
+      <div class="msgs">${msgs.map((m) => `<div class="msg ${m.from === "claude" ? "claude" : "you"}"><span class="who">${m.from === "claude" ? "Claude" : "You"}</span>${esc(m.text || "")}</div>`).join("")}</div>
+      <textarea placeholder="Reply to Claude…" rows="1" maxlength="2000"></textarea>
+      <div class="row"><button class="approve" type="button" title="It's right: close this note and its mark">${svgIcon("check", 13)} Approve</button><button class="ok" type="button">${svgIcon("send", 13)} Reply</button></div>`);
+    popover.classList.remove("hidden");
+    const box = popover.querySelector(".msgs"); box.scrollTop = box.scrollHeight;
+    const ta = popover.querySelector("textarea");
+    const grow = () => { ta.style.height = "auto"; ta.style.height = Math.min(140, ta.scrollHeight) + "px"; };
+    ta.addEventListener("input", grow);
+    ta.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendReply(note, ta); }
+      if (e.key === "Escape") { e.preventDefault(); closePopover(); }
+    });
+    popover.querySelector(".ok").addEventListener("click", () => sendReply(note, ta));
+    popover.querySelector(".approve").addEventListener("click", () => approveNote(note));
+    popover.querySelector(".x").addEventListener("click", () => closePopover());
+    placePopover();
+    if (!matchMedia("(pointer:coarse)").matches) ta.focus({ preventScroll: true }); // on phones the keyboard waits for a tap
+  }
+  async function sendReply(note, ta) {
+    const t = (ta.value || "").trim();
+    if (!t || ta.disabled) return;
+    ta.disabled = true;
+    try { await threadPost(note, { text: t }); }
+    catch (e) { ta.disabled = false; toast(`Not sent: ${e.message}.`); return; }
+    (note.thread ||= []).push({ from: "user", text: t });
+    note.status = "pending"; note.result = "";
+    updatePin(note);
+    if (REMOTE) { local.done.delete(note.batch); pollLoop(); }
+    phase = "sent"; renderToolbar();
+    if (popNote === note) openThread(note);
+  }
+  async function approveNote(note) {
+    try { await threadPost(note, { action: "approve" }); }
+    catch (e) { toast(`Couldn't approve: ${e.message}.`); return; }
+    notes = notes.filter((k) => k.id !== note.id);
+    if (note.shape) shapes = shapes.filter((k) => k.id !== note.shape);
+    undo.length = 0; redo.length = 0; // approved is final: undo doesn't bring it back
+    closePopover(); renderInk(); renderPins(); save(); renderToolbar();
+    toast(`Note ${note.n} approved.`, "ok");
+  }
+  // A comment on a mark: a note pinned at the mark's corner, linked to it.
+  let chip = null, chipTimer = null;
+  function hideChip() { clearTimeout(chipTimer); if (chip) { chip.remove(); chip = null; } }
+  function showChip(s) {
+    hideChip();
+    const b = bbox(s);
+    chip = el("button", "chip", `${svgIcon("note", 14)}Comment`);
+    chip.type = "button";
+    chip.style.left = Math.round(b.x + b.w) + "px"; chip.style.top = Math.round(b.y) + "px";
+    chip.addEventListener("pointerdown", (e) => e.stopPropagation());
+    chip.addEventListener("click", (e) => { e.stopPropagation(); const k = s; hideChip(); commentOn(k); });
+    pinsLayer.appendChild(chip);
+    chipTimer = setTimeout(hideChip, 5000);
+  }
+  function commentOn(s) {
+    const b = bbox(s);
+    createNote(Math.round(b.x + b.w), Math.round(b.y), s);
   }
 
   // ---------------------------------------------------------------------------
@@ -822,7 +921,7 @@ svg.ink g.draft { opacity: .9; }
   }
   function doUndo() { if (!undo.length) return; redo.push(snapshot()); restore(undo.pop()); }
   function doRedo() { if (!redo.length) return; undo.push(snapshot()); restore(redo.pop()); }
-  function addShape(s) { pushUndo(); s.ctx = ctxForShape(s); shapes.push(s); renderInk(); save(); }
+  function addShape(s) { pushUndo(); s.ctx = ctxForShape(s); shapes.push(s); renderInk(); save(); showChip(s); }
   function translateShape(s, o, dx, dy) {
     if (s.type === "pen") s.points = o.points.map(([x, y]) => [x + dx, y + dy]);
     else if (s.type === "arrow" || s.type === "line") { s.x1 = o.x1 + dx; s.y1 = o.y1 + dy; s.x2 = o.x2 + dx; s.y2 = o.y2 + dy; }
@@ -862,13 +961,14 @@ svg.ink g.draft { opacity: .9; }
     save();
   }
   let creating = false;
-  async function createNote(x, y) {
+  async function createNote(x, y, about = null) {
     if (creating) return;
     creating = true;
     try {
       let n;
       try { n = (await req("POST", "/note/next")).n; } catch { n = Math.max(0, ...notes.map((k) => k.n)) + 1; }
-      const note = { id: uid(), n, x, y, color: ink.id, text: "", status: "draft", ctx: ctxAtPoint(x, y), batch: null };
+      const note = { id: uid(), n, x, y, color: about ? about.color : ink.id, text: "", status: "draft", ctx: about && about.ctx ? about.ctx : ctxAtPoint(x, y), batch: null };
+      if (about) note.shape = about.id;
       notes.push(note);
       renderPins();
       openPopover(note, true);
@@ -1054,6 +1154,7 @@ svg.ink g.draft { opacity: .9; }
       const d = drag; drag = null;
       host.classList.remove("dragging");
       if (d.moved) { undo.push(d.before); if (undo.length > 60) undo.shift(); redo.length = 0; d.n.ctx = ctxAtPoint(d.n.x, d.n.y); renderPins(); save(); renderToolbar(); }
+      else if (d.n.batch) openThread(d.n);
       else openPopover(d.n, false);
     };
     pinsLayer.addEventListener("pointerup", endPinDrag);
@@ -1099,6 +1200,7 @@ svg.ink g.draft { opacity: .9; }
   let pan = null; // { x, y } midpoint of the two fingers
   const mid = () => { const v = [...touches.values()]; return { x: (v[0][0] + v[1][0]) / 2, y: (v[0][1] + v[1][1]) / 2 }; };
   function onDown(e) {
+    hideChip();
     if (e.pointerType === "touch" && mode === "draw") {
       touches.set(e.pointerId, [e.clientX, e.clientY]);
       if (touches.size >= 2) {
@@ -1603,14 +1705,23 @@ svg.ink g.draft { opacity: .9; }
     }
   }
   function onEvent(m) {
-    if (m.type === "progress" || m.type === "done" || m.type === "status" || m.type === "toast") clearTimeout(quietTimer);
+    if (m.type === "progress" || m.type === "done" || m.type === "status" || m.type === "toast" || m.type === "reply") clearTimeout(quietTimer);
     switch (m.type) {
       case "hello": setLink("on"); if (m.totals) { totals = m.totals; renderToolbar(); } break;
       case "progress": {
         const n = notes.find((k) => k.n === m.n && (!m.batch || k.batch === m.batch));
-        if (n) { n.status = m.status; if (m.message) n.result = m.message; updatePin(n); }
-        tick(m.status === "working" ? `working on note ${m.n}` : m.status === "done" ? `note ${m.n} done${m.message ? " · " + m.message : ""}` : `note ${m.n} skipped${m.message ? " · " + m.message : ""}`);
+        if (n) { n.status = m.status; if (m.message) n.result = m.message; if (m.message && (m.status === "done" || m.status === "skipped") && n.batch) (n.thread ||= []).push({ from: "claude", text: String(m.message) }); updatePin(n); if (popNote === n && popKind === "thread") openThread(n); }
+        tick(m.status === "pending" ? `note ${m.n} is back with Claude` : m.status === "working" ? `working on note ${m.n}` : m.status === "done" ? `note ${m.n} done${m.message ? " · " + m.message : ""}` : `note ${m.n} skipped${m.message ? " · " + m.message : ""}`);
         if (m.status === "done") { const d = pinsLayer.querySelector(`.pin[data-id="${n ? n.id : ""}"] .dot`); if (d) d.classList.add("wiggle"); }
+        break;
+      }
+      case "reply": {
+        const n = notes.find((k) => k.n === m.n && k.batch === m.batch);
+        if (!n) break;
+        (n.thread ||= []).push({ from: "claude", text: String(m.text || "") });
+        if (popNote === n && popKind === "thread") openThread(n);
+        else if (!popNote && !draft && !drag) openThread(n);
+        else { n.unread = true; updatePin(n); toast(`Claude replied on note ${n.n}. Tap it to answer.`); }
         break;
       }
       case "status": tick(m.text, true); break;
@@ -1621,8 +1732,7 @@ svg.ink g.draft { opacity: .9; }
         renderToolbar();
         // Another batch may still be open: ask the server instead of assuming all done.
         req("GET", `/state?url=${encodeURIComponent(pageUrl())}`).then((r) => { totals = r.totals || totals; phase = totals.open > 0 ? "sent" : "done"; renderToolbar(); }).catch(() => {});
-        toast(m.summary ? `Done. ${m.summary}` : "Done.", "ok");
-        wigglePins(70);
+        if (!m.quiet) { toast(m.summary ? `Done. ${m.summary}` : "Done.", "ok"); wigglePins(70); }
         break;
       case "clear":
         if (Array.isArray(m.urls) && !m.urls.includes(pageUrl())) { hydrate(); break; } // a remote device cleared its own pages only
