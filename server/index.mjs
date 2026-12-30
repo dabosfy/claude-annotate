@@ -720,6 +720,7 @@ async function threadFromUser(b, n, body) {
 // A reply puts the note (and its batch) back in Claude's hands.
 function reopen(b, n) {
   b.done = false;
+  if (b.approved) b.approved = b.approved.filter((k) => k !== n); // a reply after approving reopens it, and it can be approved again
   (b.noteStatus ||= {})[n] = "pending";
   for (const [, p] of state.pages) for (const note of p.notes) if (note.n === n && note.batch === b.id) { note.status = "pending"; note.result = ""; }
   if (b.device) b.progress[n] = { status: "pending", message: "" };
