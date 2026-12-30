@@ -179,6 +179,13 @@ const spawnServer = (env) => {
   const SITE = "https://example.com";
   const tok = (await (await post("/r/api/site", { origin: SITE }, RH)).json()).token;
   assert.match(tok, /^[a-f0-9]{64}$/, "site token issued");
+  assert.equal((await (await post("/r/api/site", { origin: SITE }, RH)).json()).token, tok, "a second tab of the site gets the same token");
+  const unk = await fetch(`${base}/r/t/numbers`, { method: "OPTIONS", headers: { Origin: "https://nobody.example", "Access-Control-Request-Method": "POST" } });
+  assert.equal(unk.headers.get("access-control-allow-origin"), null, "no CORS for sites nobody connected");
+  const relayH = (o) => ({ ...RH, "X-Annot-Site": tok, "X-Annot-Page-Origin": o });
+  assert.equal((await fetch(`${base}/r/api/t/progress`, { headers: relayH(SITE) })).status, 200, "the gateway's window can relay for the connected site (CSP connect-src sites)");
+  assert.equal((await fetch(`${base}/r/api/t/progress`, { headers: relayH("https://evil.example") })).status, 401, "but only for the token's own origin");
+  assert.equal((await fetch(`${base}/r/api/t/progress`, { headers: { "X-Annot-Remote": "1", "X-Annot-Site": tok, "X-Annot-Page-Origin": SITE } })).status, 403, "and only with the device's cookie");
   const TH = (o = SITE, t = tok) => ({ Authorization: `Bearer ${t}`, Origin: o });
   const tpost = (p, b, o, t) => fetch(base + p, { method: "POST", headers: { "Content-Type": "application/json", ...TH(o, t) }, body: JSON.stringify(b) });
   const tget = (p, o, t) => fetch(base + p, { headers: TH(o, t) });
@@ -229,6 +236,12 @@ const spawnServer = (env) => {
   const conJs = await (await fetch(`${base}/r/connect.js`)).text();
   assert.doesNotThrow(() => new Function(conJs), "the connect window's script parses");
   assert.match((await c2.callTool({ name: "annotate_remote", arguments: { action: "status" } })).content[0].text, /"https:\/\/example.com"/, "status lists the connected sites");
+  {
+    const tok3 = (await (await post("/r/api/site", { origin: "https://third.example" }, RH)).json()).token;
+    assert.match((await c2.callTool({ name: "annotate_remote", arguments: { action: "revoke", site: "https://third.example/any/page" } })).content[0].text, /"revoked": 1/, "one site can be revoked alone");
+    assert.equal((await tget("/r/t/progress", "https://third.example", tok3)).status, 401, "its token is void");
+    assert.equal((await tget("/r/t/progress")).status, 200, "others keep working");
+  }
   const fake = Buffer.concat([Buffer.from(PNG1, "base64").subarray(0, 33), Buffer.from("<script>not a png</script>")]).toString("base64");
   const nf = (await (await tpost("/r/t/numbers", { count: 1 })).json()).first;
   const fr = await (await tpost("/r/t/batch", { url: "https://example.com/p", notes: [note(nf, "f1", "x")], overview: fake })).json();

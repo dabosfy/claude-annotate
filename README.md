@@ -105,7 +105,7 @@ Commands of an installed plugin carry the plugin's name, so the command is `/ann
 | `/annotate:annotate <url>` | Opens the page in the plugin's own Chrome window with the tools on it. |
 | `/annotate:annotate <url> --poll` | Same, in poll mode. |
 | `/annotate:annotate listen [name] [--poll]` | Names this session for other pages' session pickers (default: the folder name), without opening a browser. |
-| `/annotate:annotate remote [--bind local\|lan\|<ip>] [--url …] [--port N]` | Pairs a remote device (see below). `remote status` lists devices and where the gateway listens, `remote revoke` cuts them all off. `phone` is an old alias. |
+| `/annotate:annotate remote [--bind local\|lan\|<ip>] [--url …] [--port N]` | Pairs a remote device (see below). `remote status` lists devices and where the gateway listens, `remote revoke` cuts them all off, `remote revoke <site>` only that site. `phone` is an old alias. |
 | `/annotate:annotate pull` | Fetches a batch that was sent but did not arrive (the check for a missing channel flag). |
 | `/annotate:annotate clear` | Removes every mark on every page and the temporary screenshots. |
 | `/annotate:annotate close` | Closes the annotation window. |
@@ -178,9 +178,9 @@ Open the page you want in that browser, open the bookmarks and tap **Annotate**.
 
 Marks live only in the page until you send them: reloading asks first, and on a single-page app the counter shows the marks of the page in view (changing route tells you if some wait on another one).
 
-The pairing lasts 12 hours and a site's connection 24 (within the pairing). Both live only in the session's memory; `/annotate:annotate remote status` lists devices and their connected sites, and `/annotate:annotate remote revoke` (or ending the session) cuts every device and site off.
+The pairing lasts 12 hours, and a site's connection until the pairing ends (all tabs of the site share it). Both live only in the session's memory; `/annotate:annotate remote status` lists devices and their connected sites, `/annotate:annotate remote revoke https://site.example` cuts off one site, and `/annotate:annotate remote revoke` (or ending the session) cuts every device and site off.
 
-If a site's security policy (CSP) doesn't allow outside scripts, the bookmark says so and does nothing; annotate that site from the machine running Claude Code instead. If the browser blocks the connect window, allow pop-ups for that site. A page that doesn't allow the in-browser screenshot still sends its notes and marks, without pictures.
+If a site's security policy (CSP) doesn't allow outside scripts, the bookmark says so and does nothing; annotate that site from the machine running Claude Code instead. If it allows the script but not calls to the gateway (`connect-src`), the connect window stays open and carries the sends and progress; keep it open (in the background is fine) while you work on that site. If the browser blocks the connect window, allow pop-ups for that site. If the link to Claude is lost while notes are open (the connection was revoked, the session restarted or can't be reached), the button turns into **Reconnect**: it connects again and catches up; notes the session no longer knows are marked lost. A page that doesn't allow the in-browser screenshot still sends its notes and marks, without pictures.
 
 Verified in an isolated container with Playwright's iPhone 15 and iPad Pro 11 emulation (touch through the DevTools protocol) and a 1280×800 desktop window:
 - pairing from the link (and by typing the code), and the bookmark loading the toolbar into a signed-in page (it showed "Signed in as …");
@@ -293,7 +293,7 @@ All of them are per session: set them on the command that starts Claude Code. Th
 | Toolbar stuck on a yellow or red dot | The page could not reach the session | Reload the page |
 | The bookmark says the site doesn't let it load | The site's CSP blocks outside scripts, or (LAN) the browser hasn't accepted the gateway's certificate | Open the pairing address once and accept the certificate after checking its fingerprint; for CSP, annotate from the machine running Claude Code |
 | Send says the window was blocked | Pop-ups are blocked for that site | Allow pop-ups for it and tap Send again (needed only to connect the site) |
-| Send says the site's connection ended | The token expired, or the session was revoked or restarted | Tap Send again and connect the site |
+| Send says the site's connection ended | The connection or the pairing ended, or the session was revoked or restarted | Tap Send (or Reconnect) and connect the site; if the pairing ended, run `/annotate:annotate remote` for a new link |
 | `remote` says the port is taken | Another session runs the remote gateway | Revoke it there, or use `--port` and point Tailscale or the tunnel at it |
 | `remote` asks for `--url` | `--bind local` without an address | Give `--url` (see [Use it remotely](#use-it-remotely)) or use `--bind <ip>` on a LAN |
 | The session picker lists an old session | Its process died a moment ago | It disappears on the next open; entries of dead processes are ignored |

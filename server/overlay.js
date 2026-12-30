@@ -1013,6 +1013,7 @@ svg.ink g.draft { opacity: .9; }
   function sendLabel() {
     const unsent = totals.unsent;
     if (phase === "sending") return { label: "Sending…", cls: "sending", disabled: true };
+    if (REMOTE && linkLost && unsent === 0 && openLocal()) return { label: "Reconnect", cls: "", disabled: false };
     if (phase === "sent" && totals.open > 0 && unsent === 0) return { label: "Claude is on it", cls: "sent", disabled: true };
     if (phase === "done" && unsent === 0) return { label: "All done", cls: "done", disabled: true };
     if (unsent === 0 && totals.notes + totals.shapes === 0) return { label: "Send to Claude", cls: "", disabled: true };
@@ -1406,37 +1407,85 @@ svg.ink g.draft { opacity: .9; }
   // ---------------------------------------------------------------------------
   // The first Send on a site opens the gateway's own window (another origin, holding the device's
   // pairing), where the person approves this origin. The token it hands back works for this origin
-  // only, for 24 hours; it is kept in this site's storage so the next page load needs no window.
+  // only, until the pairing ends; it is kept in this site's storage so the next page load needs no window.
   const SITE_KEY = `claude-annotate:${ORIGIN}`;
   let siteTok = null;
-  try { const t = JSON.parse(localStorage.getItem(SITE_KEY) || "null"); if (t && /^[a-f0-9]{64}$/.test(t.token) && t.exp > Date.now()) siteTok = t; } catch { /* no storage here */ }
+  // Read again before asking: another tab of this site may have connected it meanwhile.
+  function loadTok() {
+    try { const t = JSON.parse(localStorage.getItem(SITE_KEY) || "null"); if (t && /^[a-f0-9]{64}$/.test(t.token) && t.exp > Date.now()) siteTok = t; } catch { /* no storage here */ }
+    return siteTok;
+  }
+  loadTok();
   const storeTok = (t) => { siteTok = t; try { if (t) localStorage.setItem(SITE_KEY, JSON.stringify(t)); else localStorage.removeItem(SITE_KEY); } catch { /* memory only */ } };
+  // A token that failed: forget it here, and in storage only if storage still holds that one.
+  function dropTok(tok) {
+    if (siteTok && siteTok.token === tok) siteTok = null;
+    try { const t = JSON.parse(localStorage.getItem(SITE_KEY) || "null"); if (t && t.token === tok) localStorage.removeItem(SITE_KEY); } catch { /* ignore */ }
+  }
   const authErr = (m) => Object.assign(new Error(m), { auth: true });
+  // Sites whose CSP (connect-src) doesn't let this page call the gateway: the gateway's window relays.
+  let cspBlocked = false;
+  if (REMOTE) {
+    document.addEventListener("securitypolicyviolation", (e) => { if (String(e.blockedURI || "").startsWith(ORIGIN) && /connect-src|default-src/.test(e.effectiveDirective || e.violatedDirective || "")) cspBlocked = true; });
+    fetch(`${ORIGIN}/r/t/progress`, { mode: "cors", credentials: "omit", cache: "no-store" }).catch(() => {}); // a probe: blocked by CSP or not
+  }
+  let relayWin = null, relayReady = false, callSeq2 = 0; // a flag here: properties can't be set on another origin's window
+  const relayCalls = new Map();
+  const relayAlive = () => !!relayWin && !relayWin.closed && relayReady;
+  window.addEventListener("message", (e) => {
+    if (!relayWin || e.source !== relayWin || e.origin !== ORIGIN || !e.data) return;
+    const d = e.data;
+    if (d.type === "ca-relay-ready") relayReady = true;
+    if (d.type === "ca-result" && relayCalls.has(d.id)) { const f = relayCalls.get(d.id); relayCalls.delete(d.id); f(d); }
+  });
+  setInterval(() => { if (relayWin && relayWin.closed) { relayWin = null; relayReady = false; for (const [, f] of relayCalls) f({ ok: false, status: 0, error: "the Annotate window was closed" }); relayCalls.clear(); } }, 700);
+  function relayCall(method, p, body) {
+    if (!relayAlive()) return Promise.reject(authErr("the Annotate window that carries this site's sends was closed; tap Send or Reconnect to open it again"));
+    const id = ++callSeq2;
+    return new Promise((resolve) => { relayCalls.set(id, resolve); relayWin.postMessage({ type: "ca-call", id, method, path: p, body }, ORIGIN); });
+  }
   async function site(method, p, body) {
-    if (!siteTok) throw authErr("this site isn't connected");
+    if (!siteTok) throw authErr("this site isn't connected; tap Send to connect it");
+    const tok = siteTok.token;
+    if (cspBlocked) {
+      const r = await relayCall(method, p, body);
+      if (r.ok) return r.body;
+      if (r.status === 401) { dropTok(tok); throw authErr("this site's connection ended; tap Send to connect it again (if the pairing ended, run /annotate:annotate remote for a new link)"); }
+      if (!r.status) throw authErr(r.error || "the Annotate window was closed");
+      throw new Error(r.error || `error ${r.status}`);
+    }
     let r;
     try {
       r = await fetch(`${ORIGIN}/r/t/${p}`, { method, mode: "cors", credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
-        headers: body ? { Authorization: `Bearer ${siteTok.token}`, "Content-Type": "application/json" } : { Authorization: `Bearer ${siteTok.token}` }, body: body ? JSON.stringify(body) : undefined });
-    } catch { throw new Error("couldn't reach the Claude session"); }
+        headers: body ? { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" } : { Authorization: `Bearer ${tok}` }, body: body ? JSON.stringify(body) : undefined });
+    } catch {
+      if (cspBlocked) throw authErr("this site's security policy blocks direct sends; tap Send again to send through an Annotate window");
+      throw new Error("couldn't reach the Claude session");
+    }
     const j = await r.json().catch(() => ({}));
-    if (r.status === 401) { storeTok(null); throw authErr("this site's connection ended; tap Send again to connect it"); }
+    if (r.status === 401) { dropTok(tok); throw authErr("this site's connection ended; tap Send to connect it again (if the pairing ended, run /annotate:annotate remote for a new link)"); }
     if (!r.ok) throw new Error(j.error || `error ${r.status}`);
     return j;
   }
-  // Must run inside the tap: browsers block windows opened later.
+  // Must run inside the tap: browsers block windows opened later. Resolves once this site has a token
+  // (and, when the site's CSP needs it, once the window is ready to relay).
   function connectSite() {
+    loadTok();
+    const needRelay = cspBlocked && !relayAlive();
+    if (siteTok && !needRelay) return null;
     let w = null;
     try { w = window.open(`${ORIGIN}/r/connect`, `ca-connect-${uid()}`); } catch { w = null; } // a fresh name: no other script can look it up
-    if (!w) return Promise.reject(new Error("this browser blocked the Annotate window. Allow pop-ups for this site and tap Send again"));
+    if (!w) return Promise.reject(new Error("this browser blocked the Annotate window. Allow pop-ups for this site and tap again"));
+    if (needRelay) { relayWin = w; relayReady = false; }
     return new Promise((resolve, reject) => {
       let over = false;
       const done = (fn, v) => { if (over) return; over = true; window.removeEventListener("message", on); clearInterval(iv); clearTimeout(t); fn(v); };
       const on = (e) => {
         if (e.source !== w || e.origin !== ORIGIN || !e.data) return;
         const d = e.data;
-        if (d.type === "ca-ready") w.postMessage({ type: "ca-connect" }, ORIGIN);
-        else if (d.type === "ca-token" && /^[a-f0-9]{64}$/.test(String(d.token))) { storeTok({ token: String(d.token), exp: Number(d.exp) || Date.now() + 864e5 }); done(resolve); }
+        if (d.type === "ca-ready") w.postMessage(needRelay && siteTok ? { type: "ca-relay", token: siteTok.token } : { type: "ca-connect", relay: needRelay }, ORIGIN);
+        else if (d.type === "ca-token" && /^[a-f0-9]{64}$/.test(String(d.token))) { storeTok({ token: String(d.token), exp: Number(d.exp) || Date.now() + 864e5 }); if (!needRelay) done(resolve); }
+        else if (d.type === "ca-relay-ready") { relayReady = true; done(resolve); }
         else if (d.type === "ca-cancel") done(reject, new Error("this site wasn't connected"));
       };
       const iv = setInterval(() => { if (w.closed) setTimeout(() => done(reject, new Error("the Annotate window was closed")), 400); }, 500);
@@ -1445,25 +1494,57 @@ svg.ink g.draft { opacity: .9; }
     });
   }
   // Claude's progress on this page's batches, straight from the gateway while any is open.
-  let polling = false, pollSeq = -1;
+  let polling = false, pollSeq = -1, linkLost = false;
   const openLocal = () => [...local.batches].some((b) => !local.done.has(b));
   async function pollLoop() {
     if (polling) return;
     polling = true;
     let fails = 0;
-    while (siteTok && openLocal()) {
+    while (siteTok && openLocal() && !linkLost) {
       try {
         const r = await site("GET", `poll?since=${pollSeq}`);
         fails = 0;
         pollSeq = r.seq;
         for (const ev of r.events || []) { if (!ev || typeof ev !== "object") continue; if (ev.type === "done" && ev.batch != null) local.done.add(ev.batch); onEvent(ev); }
       } catch (e) {
-        if (e.auth) { toast("Lost the link to Claude for this site. Tap Send to connect again."); break; }
+        if (e.auth) { linkLost = true; renderToolbar(); toast("Lost the link to Claude for this site. Tap Reconnect to follow the open notes again."); break; }
         if (++fails === 3) toast("Can't reach the Claude session right now. Still trying…");
+        if (fails >= 20) { linkLost = true; renderToolbar(); toast("Still can't reach the Claude session. Tap Reconnect when it's back."); break; } // about a minute
         await new Promise((r) => setTimeout(r, 3000));
       }
     }
+    if (!siteTok && openLocal() && !linkLost) { linkLost = true; renderToolbar(); }
     polling = false;
+  }
+  // Reconnect: connect again if needed, catch up on where the open batches stand, follow them again.
+  // Batches the session no longer knows (it restarted, or the device was revoked) are marked lost.
+  async function reconnect(connecting) {
+    phase = "sending"; renderToolbar();
+    try {
+      if (connecting) await connecting;
+      const r = await site("GET", "progress");
+      const known = new Map((r.batches || []).map((b) => [b.batch, b]));
+      for (const id of [...local.batches].filter((b) => !local.done.has(b))) {
+        const b = known.get(id);
+        for (const n of notes.filter((k) => k.batch === id)) {
+          if (!b) { n.status = "skipped"; n.result = "lost: the session restarted or this device was revoked"; updatePin(n); continue; }
+          const p = b.progress && b.progress[n.n];
+          if (p) { n.status = p.status; n.result = p.message || n.result; } else if (b.done && (n.status === "pending" || n.status === "working")) n.status = "done";
+          updatePin(n);
+        }
+        if (!b || b.done) local.done.add(id);
+      }
+      linkLost = false;
+      pollSeq = r.seq;
+      totals = localTotals();
+      phase = openLocal() ? "sent" : "done";
+      renderToolbar();
+      toast(openLocal() ? "Reconnected. Following Claude again." : "Reconnected. Nothing left open.", "ok");
+      pollLoop();
+    } catch (e) {
+      phase = "sent"; renderToolbar();
+      toast(`Couldn't reconnect: ${e.message}.`);
+    }
   }
   const plain = (x) => JSON.parse(JSON.stringify(x));
   if (REMOTE) window.addEventListener("beforeunload", (e) => { if (unsentOn(pageUrl())) { e.preventDefault(); e.returnValue = ""; } }); // marks live only in this page until Send
@@ -1471,8 +1552,9 @@ svg.ink g.draft { opacity: .9; }
     if (phase === "sending") return;
     if (!popover.classList.contains("hidden")) commitPopover();
     const ns = notes.filter((n) => !n.batch), ss = shapes.filter((s) => !s.batch);
+    if (!ns.length && !ss.length && linkLost) { let c; try { c = connectSite(); } catch (e) { c = Promise.reject(e); } reconnect(c); return; }
     if (!ns.length && !ss.length) { toast("Draw something or drop a note first."); return; }
-    const connecting = siteTok ? null : connectSite();
+    const connecting = connectSite();
     phase = "sending";
     renderToolbar();
     (async () => { if (connecting) await connecting; await runRemoteSend(ns, ss); })().catch((e) => {
@@ -1503,6 +1585,7 @@ svg.ink g.draft { opacity: .9; }
     renderPins(); renderToolbar(); wigglePins();
     rim.classList.remove("flash"); void rim.offsetWidth; rim.classList.add("flash");
     const what = [r.notes ? `${r.notes} note${r.notes === 1 ? "" : "s"}` : "", r.marks ? `${r.marks} mark${r.marks === 1 ? "" : "s"}` : ""].filter(Boolean).join(" and ") || "it";
+    linkLost = false;
     toast(`Sent ${what} to ${r.to || "Claude"}.${r.listening === false ? " If nothing happens, type /annotate:annotate pull in that session." : " The pins update as Claude works."}`, "ok");
     pollLoop();
   }
