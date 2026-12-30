@@ -705,6 +705,7 @@ const TOOLS = [
       bind: { type: "string", description: "Where the gateway listens, remembered for next time: 'local' (default, 127.0.0.1; publish it with tailscale serve or a tunnel and pass url), 'lan' (every interface, HTTPS), or one IP address of this machine (HTTPS; the way to use it on a LAN)." },
       url: { type: "string", description: "For bind local: the HTTPS address that reaches 127.0.0.1:<port> from the device. Remembered." },
       port: { type: "integer", description: "Gateway port (default 47621). Remembered." },
+      site: { type: "string", description: "With action revoke: cut off only this connected site (e.g. https://example.com), keeping devices paired." },
     } },
   },
   {
@@ -767,9 +768,15 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     case "annotate_remote":
     case "annotate_phone": { // old name, still accepted
       const action = String(args.action || "pair");
+      if (action === "revoke" && args.site) {
+        let o; try { o = new URL(String(args.site)).origin; } catch { return text({ ok: false, error: "site must be an address like https://example.com" }); }
+        let n = 0;
+        for (const [k, t] of remote.sites) if (t.origin === o) { remote.sites.delete(k); n++; }
+        return text({ ok: true, site: o, revoked: n, note: n ? `${o} can't send any more; it asks to connect again on its next Send.` : `${o} wasn't connected.` });
+      }
       if (action === "revoke") {
         const n = remote.devices.size;
-        remote.devices.clear(); remote.codes.clear(); remote.sites.clear(); // used codes stay remembered
+        remote.devices.clear(); remote.codes.clear(); remote.sites.clear(); remote.origins.clear(); // used codes stay remembered
         if (remote.server) { remote.server.close(); remote.server.closeAllConnections?.(); remote.server = null; }
         return text({ ok: true, revoked: n, note: "Every paired device lost access and the remote gateway is closed." });
       }
@@ -783,7 +790,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       if (rc.addresses.length > 1) out.other_addresses = rc.addresses.slice(1);
       if (rc.bind === "lan") out.warning = (rc.publicIps && rc.publicIps.length ? `This machine has a public address (${rc.publicIps.join(", ")}): the gateway is reachable from the internet there. ` : "") + "The gateway listens on every interface of this machine, a public IP included if it has one: anyone who can reach it sees the pairing page (the code still guards it). Prefer --bind <this machine's LAN IP>.";
       if (rc.selfSigned) out.certificate = { fingerprint_sha256: rc.fingerprint, note: "Self-signed: the browser warns once. Check that the SHA-256 fingerprint it shows is this one (the pairing page shows it too), then continue. Do that on the address above before using the bookmark. Trust is on first use: on a network you don't trust, use your own certificate (cert/key in the config) or Tailscale." };
-      out.note = "On the device: open the link (or scan the QR) and tap Pair, then add the Annotate bookmark it offers; on any page in that browser, tap the bookmark to get the toolbar. The link works once, for 10 minutes: don't paste it where others can see it. The first Send on each site asks the user once (in a window from the gateway) to connect that site for 24 hours; after that Send goes straight here. The code is the same as in the link, for typing it on the gateway page by hand (give it too). In channel mode, a device that pairs shows up here as a line naming it; status lists devices either way. /annotate:annotate remote revoke cuts every device off.";
+      out.note = "On the device: open the link (or scan the QR) and tap Pair, then add the Annotate bookmark it offers; on any page in that browser, tap the bookmark to get the toolbar. The link works once, for 10 minutes: don't paste it where others can see it. The first Send on each site asks the user once (in a window from the gateway) to connect that site (until the pairing ends); after that Send goes straight here. The code is the same as in the link, for typing it on the gateway page by hand (give it too). In channel mode, a device that pairs shows up here as a line naming it; status lists devices either way. /annotate:annotate remote revoke cuts every device off; revoke with site cuts off one site.";
       out.config = CONFIG_FILE;
       return text(out);
     }
@@ -1099,7 +1106,7 @@ async function route(method, pathname, params, body) {
 // and nothing leaves it while the person draws. The device's pairing is an HttpOnly cookie of the
 // gateway's origin, which the page never holds. The first Send on a site opens the gateway's own
 // window (/r/connect), where the person approves that origin; the overlay then gets a site token
-// for that origin only (24 hours) and sends straight to /r/t/*. The server never loads the page.
+// for that origin only (until the pairing ends) and sends straight to /r/t/*. The server never loads the page.
 // Where the gateway listens, chosen with /annotate:annotate remote --bind and remembered in the
 // plugin's own config file (not Claude's settings):
 //   local (default) 127.0.0.1 only; something in front publishes it: `tailscale serve`, a tunnel.
@@ -1237,8 +1244,17 @@ const remote = {
   missesTotal: 0, // wrong codes from everyone since the last good one; too many voids every code
   devices: new Map(), // device token -> { id, name, createdAt, lastSeen, reserved, batches }
   sites: new Map(), // site token -> { device (its device token), origin, exp }: a page origin the person connected
+  origins: new Set(), // page origins connected at some point this run: they get CORS, so they can read a 401 and offer Reconnect
 };
 const SITE_TTL_MS = 24 * 60 * 60 * 1000;
+// Sites whose CSP blocks calls to the gateway: the gateway's own window (device cookie) relays the
+// page's calls. It sends the site token and the page's origin as the browser stamped it on the message.
+function siteFromRelay(req, d) {
+  const t = remote.sites.get(String(req.headers["x-annot-site"] || ""));
+  const dk = [...remote.devices].find(([, v]) => v === d)?.[0];
+  if (!t || t.exp < Date.now() || t.device !== dk || t.origin !== req.headers["x-annot-page-origin"]) return null;
+  return { d, origin: t.origin };
+}
 // The page's own calls (overlay → gateway): a bearer token for one origin, sent only by that origin.
 function siteFor(req) {
   const m = /^Bearer ([a-f0-9]{64})$/.exec(String(req.headers.authorization || ""));
@@ -1363,26 +1379,38 @@ pair(paired);
 $("cp").onclick=function(){navigator.clipboard.writeText($("bm").value).then(function(){$("cp").textContent="Copied"},function(){$("bm").select()})};})();`;
 const connectPage = () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Annotate · connect this site</title>${PAGE_STYLE}</head>
 <body><h1>Claude Annotate</h1>
-<div id="pair" hidden><p class="muted">Pair this device first.</p>${FP_LINE()}${PAIR_FORM}</div>
+<div id="pair" hidden><p class="muted">Pair this device first. If its pairing ended, run /annotate:annotate remote in the session for a new link.</p>${FP_LINE()}${PAIR_FORM}</div>
 <div id="ask" hidden><p>Let <b id="org" class="mono"></b> send notes to <b id="sess"></b>?</p>
-<p class="muted">For 24 hours, Send on that site goes straight to Claude. Scripts on that site could send notes too: connect sites you trust.</p>
+<p class="muted">Only if you just tapped Send on that site's Annotate toolbar. Until <span id="until">the pairing ends</span>, Send on that site goes straight to Claude. Scripts on that site could send notes too: connect sites you trust.</p>
 <p><button id="go" disabled>Connect</button> <button id="no" class="sec">Cancel</button></p></div>
+<div id="relay" hidden><p>This site's security policy blocks direct sends, so this window carries them.</p><p class="muted">Keep it open (it can stay in the background) while you work on <b id="rorg" class="mono"></b>. Closing it stops sends and progress until you tap Send or Reconnect again.</p></div>
 <p id="msg" class="muted"></p><p id="err" class="err"></p><script src="connect.js"></script></body></html>`;
 // Opened by the overlay inside a tap. The page tells its origin by posting to it (the browser
-// stamps e.origin); the token goes back to that origin only, after the person taps Connect.
+// stamps e.origin); the token goes back to that origin only, after the person taps Connect. The
+// button arms only while this window is visible and focused, 800 ms after it last became so: a
+// page can't slip a double-click onto it from behind. In relay mode (sites whose CSP blocks
+// calls to the gateway) the window stays open and makes the page's calls with the device cookie.
 const CONNECT_JS = `(function(){var $=function(i){return document.getElementById(i)};${PAIR_FN}
-var op=window.opener,pageOrigin=null,session="";
+var op=window.opener,pageOrigin=null,session="",relay=false,token=null,armT=null,asking=false;
 function err(t){$("err").textContent=t}
-function api(m,p,b){return fetch("api/"+p,{method:m,credentials:"same-origin",cache:"no-store",headers:b?{"X-Annot-Remote":"1","Content-Type":"application/json"}:{"X-Annot-Remote":"1"},body:b?JSON.stringify(b):undefined}).then(function(r){return r.json().catch(function(){return{}}).then(function(j){if(!r.ok)throw new Error(j.error||("error "+r.status));return j})})}
+function api(m,p,b,h){var hd={"X-Annot-Remote":"1"};if(b)hd["Content-Type"]="application/json";for(var k in h||{})hd[k]=h[k];return fetch("api/"+p,{method:m,credentials:"same-origin",cache:"no-store",headers:hd,body:b?JSON.stringify(b):undefined}).then(function(r){return r.json().catch(function(){return{}}).then(function(j){if(!r.ok){var x=new Error(j.error||("error "+r.status));x.status=r.status;throw x}return j})})}
 function tell(m){if(op&&pageOrigin){try{op.postMessage(m,pageOrigin)}catch(e){}}}
-function ask(){if(!pageOrigin||!session)return;$("pair").hidden=true;$("org").textContent=pageOrigin;$("sess").textContent=session;$("ask").hidden=false;setTimeout(function(){$("go").disabled=false},800)}
-function start(j){session=j.session;if(pageOrigin)ask();else $("msg").textContent="Waiting for the page…"}
+function disarm(){clearTimeout(armT);$("go").disabled=true}
+function arm(){disarm();if(!asking||document.visibilityState!=="visible"||!document.hasFocus())return;armT=setTimeout(function(){if(document.visibilityState==="visible"&&document.hasFocus())$("go").disabled=false},800)}
+["focus","pointerenter","pointermove"].forEach(function(t){window.addEventListener(t,function(){if($("go").disabled)arm()})});
+window.addEventListener("blur",disarm);document.addEventListener("visibilitychange",function(){if(document.visibilityState!=="visible")disarm();else arm()});
+function ask(){if(!pageOrigin||!session)return;$("pair").hidden=true;$("org").textContent=pageOrigin;$("sess").textContent=session;$("ask").hidden=false;asking=true;arm()}
+function start(j){session=j.session;if(j.until)$("until").textContent=new Date(j.until).toLocaleString([],{weekday:"short",hour:"2-digit",minute:"2-digit"});if(pageOrigin&&!token)ask();else if(!pageOrigin)$("msg").textContent="Waiting for the page…";else startRelay()}
+function startRelay(){$("ask").hidden=true;$("pair").hidden=true;$("rorg").textContent=pageOrigin;$("relay").hidden=false;document.title="Annotate · keep open";tell({type:"ca-relay-ready"})}
 if(!op){err("Open this from the Annotate toolbar on a page.");return}
-window.addEventListener("message",function(e){if(e.source!==op||pageOrigin)return;var d=e.data||{};if(d.type!=="ca-connect")return;if(!/^https?:\\/\\//.test(e.origin)){err("This page can't be connected.");return}pageOrigin=e.origin;$("msg").textContent="";ask()});
+window.addEventListener("message",function(e){if(e.source!==op)return;var d=e.data||{};
+if(!pageOrigin&&(d.type==="ca-connect"||d.type==="ca-relay")){if(!/^https?:\\/\\//.test(e.origin)){err("This page can't be connected.");return}pageOrigin=e.origin;relay=!!d.relay||d.type==="ca-relay";if(d.type==="ca-relay"&&/^[a-f0-9]{64}$/.test(String(d.token)))token=String(d.token);$("msg").textContent="";if(session)start({session:session});return}
+if(d.type==="ca-call"&&relay&&token&&e.origin===pageOrigin){var m=d.method==="POST"?"POST":"GET",p=String(d.path||"");if(!/^(numbers|batch|poll|progress|thread)(\\?since=-?[0-9]+)?$/.test(p))return;
+api(m,"t/"+p,m==="POST"?d.body||{}:null,{"X-Annot-Site":token,"X-Annot-Page-Origin":pageOrigin}).then(function(j){tell({type:"ca-result",id:d.id,ok:true,body:j})},function(x){tell({type:"ca-result",id:d.id,ok:false,status:x.status||0,error:x.message})})}});
 api("GET","whoami").then(start,function(){$("pair").hidden=false;pair(function(j){start(j)})});
 try{op.postMessage({type:"ca-ready"},"*")}catch(e){}
 $("no").onclick=function(){tell({type:"ca-cancel"});window.close()};
-$("go").onclick=function(){$("go").disabled=true;api("POST","site",{origin:pageOrigin}).then(function(r){tell({type:"ca-token",token:r.token,exp:r.exp});$("ask").hidden=true;$("msg").textContent="Connected. You can close this window.";setTimeout(function(){window.close()},300)},function(x){$("go").disabled=false;err(x.message)})};})();`;
+$("go").onclick=function(){if($("go").disabled)return;disarm();asking=false;api("POST","site",{origin:pageOrigin}).then(function(r){token=r.token;tell({type:"ca-token",token:r.token,exp:r.exp});if(relay)return startRelay();$("ask").hidden=true;$("msg").textContent="Connected. You can close this window.";setTimeout(function(){window.close()},300)},function(x){asking=true;arm();err(x.message)})};})();`;
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const CRC_TABLE = (() => { const t = new Int32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c; } return t; })();
 function crc32(buf) { let c = -1; for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 255] ^ (c >>> 8); return (c ^ -1) >>> 0; }
@@ -1517,7 +1545,7 @@ async function handleRemote(req, res) {
     const d = deviceFor(req);
     if (!d) return send(403, { ok: false, error: "forbidden" });
     const pathname = url.pathname.slice("/r/api".length);
-    if (req.method === "GET" && pathname === "/whoami") return send(200, { ok: true, session: state.name, device: d.id, bookmarklet: bookmarklet(origin) });
+    if (req.method === "GET" && pathname === "/whoami") return send(200, { ok: true, session: state.name, device: d.id, bookmarklet: bookmarklet(origin), until: Math.min(d.createdAt + DEVICE_TTL_MS, Date.now() + SITE_TTL_MS) });
     if (req.method === "POST" && pathname === "/burn" && /^application\/json\b/.test(String(req.headers["content-type"] || ""))) {
       // A link opened on a device that is already paired: use it up anyway, so it can't pair anyone else later.
       let body; try { body = JSON.parse((await readBody(req, 256)) || "{}"); } catch { return send(400, { ok: false, error: "bad request" }); }
@@ -1527,6 +1555,12 @@ async function handleRemote(req, res) {
       d.burns.push(Date.now());
       if (remote.codes.delete(c)) remote.used.set(c, Date.now() + 24 * 3600e3);
       return send(200, { ok: true });
+    }
+    if (pathname.startsWith("/t/")) {
+      if (req.method === "POST" && !/^application\/json\b/.test(String(req.headers["content-type"] || ""))) return send(415, { ok: false, error: "json only" });
+      const site = siteFromRelay(req, d);
+      if (!site) return send(401, { ok: false, error: "not connected" });
+      return siteCall(req, url, pathname.slice(2), site, send);
     }
     if (req.method !== "POST") return send(404, { ok: false, error: "not found" });
     if (!/^application\/json\b/.test(String(req.headers["content-type"] || ""))) return send(415, { ok: false, error: "json only" });
@@ -1539,8 +1573,10 @@ async function handleRemote(req, res) {
       if (!/^https?:$/.test(o.protocol) || o.origin !== body.origin) return send(400, { ok: false, error: "bad origin" });
       if (!rateOk(d, "site", 30)) return send(429, { ok: false, error: "too many sites connected in the last hour" });
       const dk = [...remote.devices].find(([, v]) => v === d)[0];
-      for (const [k, t] of remote.sites) if (t.device === dk && t.origin === o.origin) remote.sites.delete(k); // one per device and site
-      const token = crypto.randomBytes(32).toString("hex"), exp = Date.now() + SITE_TTL_MS;
+      // One per device and site, shared by its tabs: a live one is handed out again.
+      for (const [k, t] of remote.sites) if (t.device === dk && t.origin === o.origin && t.exp > Date.now()) return send(200, { ok: true, token: k, exp: t.exp });
+      remote.origins.add(o.origin);
+      const token = crypto.randomBytes(32).toString("hex"), exp = Math.min(Date.now() + SITE_TTL_MS, d.createdAt + DEVICE_TTL_MS); // never past the pairing
       remote.sites.set(token, { device: dk, origin: o.origin, exp });
       log(`remote: device ${d.id} connected ${o.origin}`);
       return send(200, { ok: true, token, exp });
@@ -1552,32 +1588,37 @@ async function handleRemote(req, res) {
 // /r/t/*: called by the overlay from the page itself, with the site token. CORS for that origin only.
 async function handleSite(req, res, url, send) {
   const o = String(req.headers.origin || "");
-  const cors = /^https?:\/\/[^/]+$/.test(o) ? { "Access-Control-Allow-Origin": o, Vary: "Origin" } : {};
+  // CORS only for origins someone connected: other sites can't even tell a gateway is there.
+  // (Also sites whose connection ended or was revoked alone, so their page can read the 401 and offer Reconnect.)
+  const known = /^https?:\/\/[^/]+$/.test(o) && remote.origins.has(o);
+  const cors = known ? { "Access-Control-Allow-Origin": o, Vary: "Origin" } : {};
   if (req.method === "OPTIONS") {
     res.writeHead(204, { ...cors, "Access-Control-Allow-Methods": "GET, POST", "Access-Control-Allow-Headers": "authorization, content-type", "Access-Control-Allow-Private-Network": "true", "Access-Control-Max-Age": "600", "Cache-Control": "no-store" });
     return res.end();
   }
   const site = siteFor(req);
   if (!site) return send(401, { ok: false, error: "not connected" }, cors);
-  const { d, origin } = site;
-  const pathname = url.pathname.slice("/r/t".length);
+  return siteCall(req, url, url.pathname.slice("/r/t".length), site, (c, b) => send(c, b, cors));
+}
+async function siteCall(req, url, pathname, { d, origin }, reply) {
+  const send = (c, b) => reply(c, b);
   const ofSite = (id) => { const b = state.batches.find((x) => x.id === id); return !!b && b.device === d.id && b.origin === origin && d.batches.has(id); };
   if (req.method === "GET" && pathname === "/poll") {
     // Only events of this device's batches drawn on this site: never the session-wide status line or other pages.
     const mine = (ev) => ev.batch != null && (ev.type === "progress" || ev.type === "done" || ev.type === "toast") && ofSite(ev.batch);
     const r = await pollEvents(Number(url.searchParams.get("since") ?? -1));
-    return send(200, { seq: r.seq, events: r.events.filter(mine) }, cors);
+    return send(200, { seq: r.seq, events: r.events.filter(mine) });
   }
   if (req.method === "GET" && pathname === "/progress") {
     const list = state.batches.filter((b) => ofSite(b.id)).slice(-10).map((b) => ({ batch: b.id, done: !!b.done, summary: b.summary || "", notes: b.noteNums, progress: b.progress }));
-    return send(200, { ok: true, seq: eventSeq, session: state.name, batches: list }, cors);
+    return send(200, { ok: true, seq: eventSeq, session: state.name, batches: list });
   }
-  if (req.method !== "POST") return send(404, { ok: false, error: "not found" }, cors);
-  if (!/^application\/json\b/.test(String(req.headers["content-type"] || ""))) return send(415, { ok: false, error: "json only" }, cors);
+  if (req.method !== "POST") return send(404, { ok: false, error: "not found" });
+  if (!/^application\/json\b/.test(String(req.headers["content-type"] || ""))) return send(415, { ok: false, error: "json only" });
   let body;
-  try { body = JSON.parse((await readBody(req, pathname === "/batch" ? 40e6 : 1e5)) || "{}"); } catch { return send(400, { ok: false, error: "bad request" }, cors); }
+  try { body = JSON.parse((await readBody(req, pathname === "/batch" ? 40e6 : 1e5)) || "{}"); } catch { return send(400, { ok: false, error: "bad request" }); }
   if (pathname === "/numbers") {
-    if (!rateOk(d, "numbers", 60)) return send(429, { ok: false, error: "too many Sends in the last hour" }, cors);
+    if (!rateOk(d, "numbers", 60)) return send(429, { ok: false, error: "too many Sends in the last hour" });
     const count = Math.round(clampN(Number(body.count) || 0, 0, 200));
     // A failed Send left numbers unused: hand the same ones out again instead of skipping ahead.
     const held = [...d.reserved].sort((a, b) => a - b);
@@ -1588,16 +1629,16 @@ async function handleSite(req, res, url, send) {
     else { first = state.nextNote; state.nextNote += count; }
     d.reserved = new Set();
     for (let i = 0; i < count; i++) d.reserved.add(first + i);
-    return send(200, { ok: true, first, seq: eventSeq }, cors); // seq: poll from here to miss nothing of the coming batch
+    return send(200, { ok: true, first, seq: eventSeq }); // seq: poll from here to miss nothing of the coming batch
   }
   if (pathname === "/batch") {
     let u;
-    try { u = new URL(String(body.url || "")); } catch { return send(400, { ok: false, error: "an http(s) url is required" }, cors); }
-    if (u.origin !== origin) return send(403, { ok: false, error: "this page isn't the connected site" }, cors);
-    if (!rateOk(d, "batch", 30)) return send(429, { ok: false, error: "too many batches in the last hour" }, cors);
-    try { return send(200, await remoteBatch(d, body), cors); } catch (e) { return send(e.code && Number.isInteger(e.code) ? e.code : 500, { ok: false, error: e.message }, cors); }
+    try { u = new URL(String(body.url || "")); } catch { return send(400, { ok: false, error: "an http(s) url is required" }); }
+    if (u.origin !== origin) return send(403, { ok: false, error: "this page isn't the connected site" });
+    if (!rateOk(d, "batch", 30)) return send(429, { ok: false, error: "too many batches in the last hour" });
+    try { return send(200, await remoteBatch(d, body)); } catch (e) { return send(e.code && Number.isInteger(e.code) ? e.code : 500, { ok: false, error: e.message }); }
   }
-  return send(404, { ok: false, error: "not found" }, cors);
+  return send(404, { ok: false, error: "not found" });
 }
 async function startRemote(args = {}) {
   const next = await configureRemote(args);
@@ -1666,7 +1707,7 @@ async function writeSessionFile() {
     try { process.kill(pid, 0); } catch { await fsp.rm(path.join(SESSIONS_DIR, f), { force: true }).catch(() => {}); }
   }
   const file = path.join(SESSIONS_DIR, `${PARENT_PID}.json`);
-  const tmp = `${file}.${process.pid}.tmp`; // write then rename: readers never see half a file
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`; // write then rename: readers never see half a file
   await fsp.writeFile(tmp, JSON.stringify({ endpoint, token: TOKEN, pid: process.pid, id: SESSION_ID, name: state.name, cwd: process.cwd(), listening: state.listening, startedAt: STARTED_AT }), { mode: 0o600 });
   await fsp.rename(tmp, file);
 }
