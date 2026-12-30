@@ -769,7 +769,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       const action = String(args.action || "pair");
       if (action === "revoke") {
         const n = remote.devices.size;
-        remote.devices.clear(); remote.codes.clear(); remote.used.clear(); remote.sites.clear();
+        remote.devices.clear(); remote.codes.clear(); remote.sites.clear(); // used codes stay remembered
         if (remote.server) { remote.server.close(); remote.server.closeAllConnections?.(); remote.server = null; }
         return text({ ok: true, revoked: n, note: "Every paired device lost access and the remote gateway is closed." });
       }
@@ -1321,7 +1321,7 @@ function clientOf(req) {
   const peer = String(req.socket.remoteAddress || "?");
   if (!/^(127\.|::1$|::ffff:127\.)/.test(peer)) return peer; // only a local proxy's X-Forwarded-For is trusted
   const xff = String(req.headers["x-forwarded-for"] || "").split(",").map((x) => x.trim()).filter(Boolean);
-  return xff.length ? xff[xff.length - 1] : peer;
+  return xff.length && net.isIP(xff[xff.length - 1]) ? xff[xff.length - 1] : peer; // a non-address is ignored
 }
 const PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const PAGE_STYLE = `<style>body{font:16px/1.4 system-ui,-apple-system,sans-serif;margin:0;padding:24px;background:#14111a;color:#f4f1f7;max-width:760px}h1{font-size:20px}h2{font-size:17px;margin-top:28px}input,button,textarea{font:inherit;border-radius:12px;border:0;padding:12px 14px;box-sizing:border-box}#c{width:9ch;letter-spacing:.2em;font-size:22px;text-align:center}button{background:#ff4d8d;color:#2a0a17;font-weight:700}button:disabled{opacity:.5}button.sec{background:#2b2535;color:#f4f1f7}textarea{width:100%;height:110px;margin-top:8px;font-size:12px;background:#221d2b;color:#f4f1f7}.muted{color:#a39fad;font-size:14px}.err{color:#ff8a8a}ol{padding-left:22px}li{margin:4px 0}a.bl{display:inline-block;padding:10px 14px;border-radius:12px;background:#2b2535;color:#ff4d8d;font-weight:700;text-decoration:none}img{max-width:100%;border-radius:10px;margin:8px 0;border:1px solid #2b2535}.mono,code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;white-space:pre-wrap;word-break:break-all}#notes li{background:#221d2b;border-radius:8px;padding:6px 8px}</style>`;
@@ -1347,18 +1347,18 @@ $("bl").onclick=function(e){e.preventDefault()};
 // opens can't pair this browser with someone else's gateway, or burn its tries, behind the person's back.
 function api(p,b){return fetch("api/"+p,{method:b?"POST":"GET",credentials:"same-origin",cache:"no-store",headers:b?{"X-Annot-Remote":"1","Content-Type":"application/json"}:{"X-Annot-Remote":"1"},body:b?JSON.stringify(b):undefined}).then(function(r){return r.ok?r.json():null}).catch(function(){return null})}
 function unpaired(){$("out").hidden=true;$("in").hidden=false;$("ask").hidden=true;$("f").hidden=false}
-function fromLink(){
+function fromLink(first){
 var h=location.hash,m=/[#&]c=\s*([0-9]{6})(?![0-9])/i.exec(h),hasC=/[#&]c=/i.test(h);
 if(hasC)history.replaceState(null,"",location.pathname);
 api("whoami").then(function(j){
-if(j){if(m)api("burn",{code:m[1]});return paired(j)}
+if(j){if(m&&first)api("burn",{code:m[1]});return paired(j)}
 if(!hasC)return unpaired();
 if(!m){unpaired();$("err").textContent="This link is incomplete. Type the code from the session instead.";return}
 $("err").textContent="";$("out").hidden=true;$("in").hidden=false;$("host").textContent=location.host;$("ask").hidden=false;$("f").hidden=true;$("go").disabled=false;
 $("go").onclick=function(){$("go").disabled=true;pairWith(m[1],paired).then(function(ok){if(ok)return;api("whoami").then(function(j){if(j){$("err").textContent="";return paired(j)}$("ask").hidden=true;$("f").hidden=false})})}})}
-fromLink();
-window.addEventListener("hashchange",fromLink); // a new link opened in this same tab only changes the #
-window.addEventListener("pageshow",function(e){if(e.persisted)fromLink()}); // back from another page: paired may have changed
+fromLink(true);
+window.addEventListener("hashchange",function(){fromLink(false)}); // a new link opened in this same tab only changes the #
+window.addEventListener("pageshow",function(e){if(e.persisted)fromLink(false)}); // back from another page: paired may have changed
 pair(paired);
 $("cp").onclick=function(){navigator.clipboard.writeText($("bm").value).then(function(){$("cp").textContent="Copied"},function(){$("bm").select()})};})();`;
 const connectPage = () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Annotate · connect this site</title>${PAGE_STYLE}</head>
@@ -1502,7 +1502,7 @@ async function handleRemote(req, res) {
       return send(403, { ok: false, error: "Wrong or expired code. Run /annotate:annotate remote again for a new one." });
     }
     remote.codes.delete(code); // one use
-    remote.used.set(code, Date.now() + CODE_TTL_MS);
+    remote.used.set(code, Date.now() + 24 * 3600e3); // a day: opening an old link again never costs a try
     remote.missesTotal = 0;
     remote.misses.delete(who);
     const token = crypto.randomBytes(24).toString("hex");
@@ -1522,7 +1522,10 @@ async function handleRemote(req, res) {
       // A link opened on a device that is already paired: use it up anyway, so it can't pair anyone else later.
       let body; try { body = JSON.parse((await readBody(req, 256)) || "{}"); } catch { return send(400, { ok: false, error: "bad request" }); }
       const c = String(body.code || "");
-      if (remote.codes.delete(c)) remote.used.set(c, Date.now() + CODE_TTL_MS);
+      d.burns = (d.burns || []).filter((t) => Date.now() - t < 3600e3);
+      if (d.burns.length >= 10) return send(429, { ok: false, error: "too many" });
+      d.burns.push(Date.now());
+      if (remote.codes.delete(c)) remote.used.set(c, Date.now() + 24 * 3600e3);
       return send(200, { ok: true });
     }
     if (req.method !== "POST") return send(404, { ok: false, error: "not found" });
